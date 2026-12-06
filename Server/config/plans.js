@@ -70,6 +70,18 @@ const resolvePlan = (user, plans) => {
 
 const planOfUser = async (user) => resolvePlan(user, await getPlans());
 
+/** The plan's limits with an admin's per-user overrides applied: { maxProjects (null = unlimited), maxMembers, overridden } */
+const effectiveLimits = (plan, user) => {
+    const o = user?.limitOverrides || {};
+    const hasProjects = typeof o.maxProjects === 'number';
+    const hasMembers = typeof o.maxMembers === 'number';
+    return {
+        maxProjects: hasProjects ? (o.maxProjects < 0 ? null : o.maxProjects) : plan.maxProjects ?? null,
+        maxMembers: hasMembers ? o.maxMembers : plan.maxMembers,
+        overridden: { maxProjects: hasProjects, maxMembers: hasMembers },
+    };
+};
+
 /** What a user may do, in one object */
 const accessOfUser = async (user) => {
     const plans = await getPlans();
@@ -82,8 +94,7 @@ const accessOfUser = async (user) => {
         isPaid: plan.key !== FREE_KEY,
         expired,
         expiresAt,
-        maxProjects: plan.maxProjects ?? null,
-        maxMembers: plan.maxMembers,
+        ...effectiveLimits(plan, user),
         features: { customFormats: plan.features?.customFormats !== false, companyDetails: plan.features?.companyDetails !== false },
     };
 };
@@ -91,7 +102,7 @@ const accessOfUser = async (user) => {
 /** What a team may do: it follows the plan of the team's owner */
 const accessOfOrgOwner = async (ownerId) => {
     const User = require('../models/User'); // loaded here to keep the module graph simple
-    const owner = ownerId ? await User.findById(ownerId).select('plan planExpiresAt').lean() : null;
+    const owner = ownerId ? await User.findById(ownerId).select('plan planExpiresAt limitOverrides').lean() : null;
     return accessOfUser(owner || { plan: FREE_KEY });
 };
 
@@ -119,5 +130,5 @@ const grantEnd = (user, access, plan) => {
 
 module.exports = {
     FREE_KEY, MAX_PLANS, MAX_PERKS,
-    getPlans, getPlan, invalidatePlans, resolvePlan, planOfUser, accessOfUser, accessOfOrgOwner, publicPlan, grantEnd,
+    getPlans, getPlan, invalidatePlans, resolvePlan, effectiveLimits, planOfUser, accessOfUser, accessOfOrgOwner, publicPlan, grantEnd,
 };

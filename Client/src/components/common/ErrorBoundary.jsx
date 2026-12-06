@@ -1,6 +1,7 @@
 // src/components/common/ErrorBoundary.jsx
 import React from 'react';
 import { AlertCircle, RefreshCw } from 'lucide-react';
+import { reportError } from '../../utils/reportError';
 
 class ErrorBoundary extends React.Component {
     constructor(props) {
@@ -15,6 +16,7 @@ class ErrorBoundary extends React.Component {
     componentDidCatch(error, errorInfo) {
         this.setState({ errorInfo });
         console.error('ErrorBoundary caught an error:', error, errorInfo);
+        reportError(error);
     }
 
     handleReset = () => {

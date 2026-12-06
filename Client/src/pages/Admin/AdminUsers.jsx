@@ -1,6 +1,6 @@
 // src/pages/Admin/AdminUsers.jsx - find users and change their plan by hand
 import React, { useCallback, useEffect, useState } from 'react';
-import { Activity, AlertCircle, Ban, Check, ChevronLeft, ChevronRight, Crown, Loader, Pencil, Search, Shield, UserCheck, Users } from 'lucide-react';
+import { Activity, AlertCircle, Ban, Check, ChevronLeft, ChevronRight, Crown, Gauge, Loader, Pencil, Search, Shield, UserCheck, Users } from 'lucide-react';
 import { adminApi } from '../../utils/api';
 import { durationLabel } from '../../utils/plans';
 import UserUsage from './UserUsage';
@@ -104,6 +104,79 @@ const PlanEditor = ({ user, plans, onSaved, onCancel }) => {
     );
 };
 
+/** Inline editor: give this one person more (or fewer) projects or team members than their plan */
+const LimitsEditor = ({ user, onSaved, onCancel }) => {
+    const current = user.limitOverrides || {};
+    // 'plan' follows the plan, 'unlimited', or 'custom' with a number
+    const [mode, setMode] = useState(current.maxProjects === 'unlimited' ? 'unlimited' : typeof current.maxProjects === 'number' ? 'custom' : 'plan');
+    const [projects, setProjects] = useState(typeof current.maxProjects === 'number' ? String(current.maxProjects) : String(user.maxProjects ?? 5));
+    const [membersOn, setMembersOn] = useState(typeof current.maxMembers === 'number');
+    const [members, setMembers] = useState(String(typeof current.maxMembers === 'number' ? current.maxMembers : user.maxMembers ?? 2));
+    const [saving, setSaving] = useState(false);
+    const [error, setError] = useState(null);
+
+    const save = async (e) => {
+        e.preventDefault();
+        setSaving(true);
+        setError(null);
+        try {
+            const res = await adminApi.setUserLimits(user.id, {
+                maxProjects: mode === 'plan' ? null : mode === 'unlimited' ? 'unlimited' : Number(projects),
+                maxMembers: membersOn ? Number(members) : null,
+            });
+            onSaved(res.user);
+        } catch (err) {
+            setError(err.message);
+            setSaving(false);
+        }
+    };
+
+    return (
+        <form onSubmit={save} className="flex flex-wrap items-end gap-4">
+            <div>
+                <p className="field-label">Projects</p>
+                <div className="flex flex-wrap items-center gap-2">
+                    <div className="segmented" role="group" aria-label="Project limit">
+                        <button type="button" aria-pressed={mode === 'plan'} onClick={() => setMode('plan')}>
+                            Plan ({user.planProjects === null ? 'unlimited' : user.planProjects})
+                        </button>
+                        <button type="button" aria-pressed={mode === 'custom'} onClick={() => setMode('custom')}>Set a number</button>
+                        <button type="button" aria-pressed={mode === 'unlimited'} onClick={() => setMode('unlimited')}>Unlimited</button>
+                    </div>
+                    {mode === 'custom' && (
+                        <input
+                            type="number" min="0" max="10000" value={projects} onChange={(e) => setProjects(e.target.value)}
+                            className="input h-8 w-24 py-0" aria-label="Number of projects" required
+                        />
+                    )}
+                </div>
+            </div>
+            <div>
+                <p className="field-label">Team members</p>
+                <div className="flex items-center gap-2">
+                    <label className="flex items-center gap-2 text-[13px]">
+                        <input type="checkbox" checked={membersOn} onChange={(e) => setMembersOn(e.target.checked)} />
+                        Set a number (plan: {user.planMembers})
+                    </label>
+                    {membersOn && (
+                        <input
+                            type="number" min="1" max="100" value={members} onChange={(e) => setMembers(e.target.value)}
+                            className="input h-8 w-20 py-0" aria-label="Number of team members" required
+                        />
+                    )}
+                </div>
+            </div>
+            <div className="flex gap-2">
+                <button type="button" onClick={onCancel} className="btn btn-ghost btn-sm">Cancel</button>
+                <button type="submit" disabled={saving} className="btn btn-primary btn-sm">
+                    {saving ? <Loader className="animate-spin" /> : <Check />} Save limits
+                </button>
+            </div>
+            {error && <p className="w-full text-[12px] text-danger" role="alert">{error}</p>}
+        </form>
+    );
+};
+
 const AdminUsers = ({ initialPlan = 'all', onChanged }) => {
     const [plan, setPlan] = useState(initialPlan);
     const [searchInput, setSearchInput] = useState('');
@@ -113,6 +186,7 @@ const AdminUsers = ({ initialPlan = 'all', onChanged }) => {
     const [error, setError] = useState(null);
     const [editingId, setEditingId] = useState(null);
     const [usageId, setUsageId] = useState(null);
+    const [limitsId, setLimitsId] = useState(null);
     const [sort, setSort] = useState('new');
     const [message, setMessage] = useState(null);
     const [plans, setPlans] = useState([]);
@@ -161,6 +235,12 @@ const AdminUsers = ({ initialPlan = 'all', onChanged }) => {
         } catch (err) {
             setError(err.message);
         }
+    };
+
+    const onLimitsSaved = (updated) => {
+        setLimitsId(null);
+        setMessage(`Limits saved for ${updated.name}.`);
+        load();
     };
 
     const onSaved = (updated) => {
@@ -248,7 +328,8 @@ const AdminUsers = ({ initialPlan = 'all', onChanged }) => {
                                             <td className="px-4 py-3"><PlanCell user={u} /></td>
                                             <td className="tabular px-4 py-3">
                                                 {u.projectCount}
-                                                {u.maxProjects != null && <span className="text-fg-subtle"> / {u.maxProjects}</span>}
+                                                <span className="text-fg-subtle"> / {u.maxProjects ?? '∞'}</span>
+                                                {u.limitOverrides?.maxProjects != null && <span className="badge badge-outline ml-1.5" title="Set by an admin, not the plan">custom</span>}
                                             </td>
                                             <td className="tabular px-4 py-3">
                                                 {u.usage.copied}
@@ -269,8 +350,13 @@ const AdminUsers = ({ initialPlan = 'all', onChanged }) => {
                                                     <Activity /> Usage
                                                 </button>
                                                 {editingId !== u.id && (
-                                                    <button type="button" onClick={() => { setEditingId(u.id); setMessage(null); }} className="btn btn-ghost btn-sm">
+                                                    <button type="button" onClick={() => { setEditingId(u.id); setLimitsId(null); setMessage(null); }} className="btn btn-ghost btn-sm">
                                                         <Pencil /> Plan
+                                                    </button>
+                                                )}
+                                                {limitsId !== u.id && (
+                                                    <button type="button" onClick={() => { setLimitsId(u.id); setEditingId(null); setMessage(null); }} className="btn btn-ghost btn-sm">
+                                                        <Gauge /> Limits
                                                     </button>
                                                 )}
                                                 {!u.isAdmin && (
@@ -288,6 +374,13 @@ const AdminUsers = ({ initialPlan = 'all', onChanged }) => {
                                             <tr className="bg-bg-subtle">
                                                 <td colSpan={7} className="px-4 py-4">
                                                     <UserUsage userId={u.id} />
+                                                </td>
+                                            </tr>
+                                        )}
+                                        {limitsId === u.id && (
+                                            <tr className="bg-bg-subtle">
+                                                <td colSpan={7} className="px-4 py-3">
+                                                    <LimitsEditor user={u} onSaved={onLimitsSaved} onCancel={() => setLimitsId(null)} />
                                                 </td>
                                             </tr>
                                         )}

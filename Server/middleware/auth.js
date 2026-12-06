@@ -61,6 +61,9 @@ const verifyToken = async (req, res, next) => {
             name: decodedToken.name || decodedToken.email?.split('@')[0] || 'User',
             emailVerified: decodedToken.email_verified || false,
             picture: decodedToken.picture || null,
+            // When they last typed their password / used Google (ms), and whether a second step (MFA) was used
+            authTime: decodedToken.auth_time ? decodedToken.auth_time * 1000 : null,
+            secondFactor: Boolean(decodedToken.firebase?.sign_in_second_factor),
         };
 
         next();

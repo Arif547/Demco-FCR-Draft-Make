@@ -1,14 +1,20 @@
 // src/ErrorPage.jsx - Router error element (404 / unexpected errors)
-import React from 'react';
+import React, { useEffect } from 'react';
 import { Link, isRouteErrorResponse, useRouteError } from 'react-router';
 import { ArrowLeft } from 'lucide-react';
 import Logo from './components/ui/Logo';
 import ThemeSwitcher from './components/ui/ThemeSwitcher';
+import { reportError } from './utils/reportError';
 
 const ErrorPage = () => {
     const error = useRouteError();
     const isNotFound = !error || (isRouteErrorResponse(error) && error.status === 404);
     const status = isRouteErrorResponse(error) ? error.status : isNotFound ? 404 : 500;
+
+    // A missing page is not a bug; anything else is
+    useEffect(() => {
+        if (!isNotFound && !isRouteErrorResponse(error)) reportError(error);
+    }, [error, isNotFound]);
 
     return (
         <div className="relative flex min-h-screen flex-col bg-bg text-fg">

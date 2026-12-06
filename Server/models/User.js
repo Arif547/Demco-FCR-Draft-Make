@@ -62,6 +62,12 @@ const userSchema = new mongoose.Schema({
         type: Date,
         default: null,
     },
+    // Set by an admin for this one person, on top of their plan. null = follow the plan.
+    // maxProjects: a number, or -1 for unlimited. maxMembers: a number (their team's size limit).
+    limitOverrides: {
+        maxProjects: { type: Number, default: null },
+        maxMembers: { type: Number, default: null },
+    },
     // Last time they used the app (any signed-in request, noted at most every 5 minutes), and the
     // days (YYYY-MM-DD) they were active, newest last, up to 90. Shown to admins as usage.
     lastActiveAt: {

@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { adminApi } from '../../utils/api';
 import { fmtDateTime } from './adminFormat';
+import AdminErrors from './AdminErrors';
 
 // The part of the action before the dot picks the icon
 const ICONS = { plan: Layers, payment: Receipt, billing: Wallet, user: UserCog, site: Megaphone, projects: Settings2 };
@@ -14,7 +15,8 @@ const iconFor = (action) => {
     return ICONS[action.split('.')[0]] || Settings2;
 };
 
-const AdminActivity = () => {
+const AdminActivity = ({ errorCount = 0, onChanged }) => {
+    const [view, setView] = useState('changes');
     const [page, setPage] = useState(1);
     const [data, setData] = useState(null);
     const [error, setError] = useState(null);
@@ -34,6 +36,13 @@ const AdminActivity = () => {
 
     return (
         <div className="animate-in space-y-4">
+            <div className="segmented" role="group" aria-label="Show">
+                <button type="button" aria-pressed={view === 'changes'} onClick={() => setView('changes')}>Admin changes</button>
+                <button type="button" aria-pressed={view === 'errors'} onClick={() => setView('errors')}>
+                    Errors{errorCount > 0 && <span className="tabular ml-1.5 text-warning">{errorCount}</span>}
+                </button>
+            </div>
+            {view === 'errors' ? <AdminErrors onChanged={onChanged} /> : (<>
             <p className="copy max-w-xl">A record of what admins changed, newest first. Entries are kept for 180 days.</p>
             {error && <div className="note note-error" role="alert"><AlertCircle aria-hidden="true" /><span>{error}</span></div>}
 
@@ -71,6 +80,7 @@ const AdminActivity = () => {
                     </div>
                 </div>
             )}
+            </>)}
         </div>
     );
 };

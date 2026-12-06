@@ -93,6 +93,9 @@ public
 .out
 .storybook-out
 
+# Database backups (contain everyone's data)
+backups/
+
 # Temporary folders
 tmp/
 temp/

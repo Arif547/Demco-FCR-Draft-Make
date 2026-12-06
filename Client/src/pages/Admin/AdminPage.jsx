@@ -25,10 +25,11 @@ const TABS = [
 ];
 
 const AdminPage = () => {
-    const { user } = useAuth();
+    const { user, signOut } = useAuth();
     const [searchParams, setSearchParams] = useSearchParams();
     const [stats, setStats] = useState(null);
     const [error, setError] = useState(null);
+    const [errorCode, setErrorCode] = useState(null); // ReauthRequired, EmailNotVerified, MfaRequired…
 
     const tab = TABS.some((t) => t.id === searchParams.get('tab')) ? searchParams.get('tab') : 'overview';
     const planFilter = searchParams.get('plan') || 'all';
@@ -37,10 +38,12 @@ const AdminPage = () => {
 
     const loadStats = useCallback(async () => {
         setError(null);
+        setErrorCode(null);
         try {
             setStats(await adminApi.getStats());
         } catch (err) {
             setError(err.message);
+            setErrorCode(err.data?.error || null);
         }
     }, []);
 
@@ -87,6 +90,9 @@ const AdminPage = () => {
                                 {t.id === 'payments' && stats?.pendingPayments > 0 && (
                                     <span className="badge badge-amber tabular px-1.5 text-[11px]">{stats.pendingPayments}</span>
                                 )}
+                                {t.id === 'activity' && stats?.errors24h > 0 && (
+                                    <span className="badge badge-red tabular px-1.5 text-[11px]" title="Errors in the last 24 hours">{stats.errors24h}</span>
+                                )}
                                 {t.id === 'feedback' && stats?.feedbackNew > 0 && (
                                     <span className="badge badge-amber tabular px-1.5 text-[11px]">{stats.feedbackNew}</span>
                                 )}
@@ -104,6 +110,12 @@ const AdminPage = () => {
                     <div className="note note-error mb-6" role="alert">
                         <AlertCircle aria-hidden="true" />
                         <span>{error}</span>
+                        {errorCode === 'ReauthRequired' && (
+                            <button type="button" className="btn btn-secondary btn-sm ml-auto shrink-0" onClick={() => signOut()}>Sign in again</button>
+                        )}
+                        {errorCode === 'EmailNotVerified' && (
+                            <Link to="/settings?tab=security" className="btn btn-secondary btn-sm ml-auto shrink-0">Open Security</Link>
+                        )}
                     </div>
                 )}
                 {tab === 'overview' && (
@@ -119,7 +131,7 @@ const AdminPage = () => {
                 {tab === 'projects' && <AdminOldProjects onChanged={loadStats} />}
                 {tab === 'feedback' && <AdminFeedback onChanged={loadStats} />}
                 {tab === 'site' && <AdminSite onChanged={loadStats} />}
-                {tab === 'activity' && <AdminActivity />}
+                {tab === 'activity' && <AdminActivity errorCount={stats?.errors24h || 0} onChanged={loadStats} />}
             </div>
         </div>
     );

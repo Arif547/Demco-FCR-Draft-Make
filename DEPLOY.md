@@ -92,6 +92,8 @@ Set these in **Vercel → Project → Settings → Environment Variables**
 | `ADMIN_EMAILS`         | yes      | Emails that may open `/admin`, e.g. `you@example.com`                         |
 | `NODE_ENV`             | yes      | `production` (Vercel normally sets this itself)                               |
 | `BKASH_NUMBER`, `BKASH_ACCOUNT_TYPE`, `PRO_YEARLY_PRICE_BDT` | no | Only a starting point. Real payment methods and plan prices are set in `/admin`. |
+| `ADMIN_MAX_SESSION_HOURS` | no | Admins must have signed in within this many hours (default `24`, `0` = off). See section 9. |
+| `ADMIN_REQUIRE_MFA`    | no       | `true` also asks admins for 2-step verification (turn it on in Firebase first). See section 9. |
 
 Do **not** set `DEV_AUTH_BYPASS`. It skips login and must never be on in production.
 
@@ -155,6 +157,8 @@ website instead, `Client/vercel.json` does the same job.
 - [ ] An email listed in `ADMIN_EMAILS` can open `/admin`
 - [ ] Feedback button sends a message and it shows in **Admin → Feedback**
 - [ ] A normal user cannot open `/admin`
+- [ ] An admin whose email is **not verified** is told to verify it (Settings → Security)
+- [ ] `npm run backup` (in `Server`) makes a folder under `Server/backups`
 
 ---
 
@@ -194,13 +198,65 @@ website instead, `Client/vercel.json` does the same job.
 
 ---
 
-## 9. Good to know
+## 9. Safety, backups and errors
+
+### Backups
+MongoDB Atlas' **free tier has no automatic backups**, so make your own.
+
+```powershell
+cd Server
+npm run backup                 # saves everything to Server/backups/<date-time>/
+npm run backup -- --keep=14    # same, and removes all but the newest 14 copies
+```
+
+- Run it at least once a week, and before any big change. Copy the folder somewhere
+  that is **not** this computer (Google Drive, an external disk).
+- The files contain everyone's data. Treat them like passwords. `Server/backups/` is
+  git-ignored.
+- To see what a restore would do (changes nothing):
+  `npm run restore -- backups/<folder>`
+  To really restore: add `--yes`. Add `--only=users,fcrprojects` for some collections only,
+  and `--drop` to empty each collection first. Restore writes to the database in
+  `MONGODB_URI`, so check which one that is first.
+- Paid Atlas tiers (M10 and up) have built-in backups; use those if you upgrade.
+
+### Errors
+Server failures (5xx answers) and browser crashes are collected in
+**Admin → Activity → Errors**. The same error is shown once with a count and kept for
+30 days. A red number on the Activity tab means something failed in the last 24 hours.
+This is a simple built-in log; a service such as Sentry can be added later.
+
+### Admin sign-in
+An admin can change plans and see everyone's data, so being on `ADMIN_EMAILS` is not
+enough:
+
+- **The email must be verified.** Google accounts always are. For an email/password
+  account, open Settings → Security and press the verify button. Without this, anyone
+  could register an account with an admin's address.
+- **The sign-in must be recent** (24 hours by default). When it is older, the admin page
+  shows **Sign in again**. Change the limit with `ADMIN_MAX_SESSION_HOURS`.
+- **2-step verification (optional).** Firebase supports it, but you must first upgrade
+  the project to *Identity Platform* and enable MFA in Firebase (this can cost money
+  and needs a way for admins to enrol, which the app does not have yet). Only then set
+  `ADMIN_REQUIRE_MFA=true`; if you set it before enrolling, admins are locked out.
+
+### Looking at a user's projects
+In **Admin → Users → Usage**, an admin can open a user's project **read-only** to help
+with a problem. Every look is written to **Admin → Activity**.
+
+### One person needs more (or fewer) projects
+**Admin → Users → Limits** sets the number of projects or team members for one person,
+on top of their plan. The plan itself does not change.
+
+---
+
+## 10. Good to know
 
 - Never commit `.env` files or Firebase service-account keys. If a secret is ever
   shared by mistake, create a new one and delete the old one.
 - On Vercel the server runs as short-lived functions. The first request after a
-  quiet period can be slow, and a request can fail if the database is unreachable
-  at that moment; retrying works.
+  quiet period can be slow. If the database cannot be reached for a moment, visitors get
+  a "try again" message (HTTP 503) and the next request reconnects by itself.
 - Requests larger than about 4.5 MB are rejected by Vercel, even though the server
   accepts 10 MB.
 - PO Processor and Data Formatter run entirely in the browser and work without an

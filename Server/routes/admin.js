@@ -10,6 +10,7 @@ const Payment = require('../models/Payment');
 const FCRProject = require('../models/FCRProject');
 const Organization = require('../models/Organization');
 const Feedback = require('../models/Feedback');
+const ErrorLog = require('../models/ErrorLog');
 const {
     MAX_METHODS, TYPE_NAMES, cleanMethod, getBillingConfig, saveBillingConfig, resetBillingConfig, isAdminUser,
 } = require('../config/billing');
@@ -19,7 +20,7 @@ const { logAdmin } = require('../utils/adminLog');
 const { cleanPorcelainTexts } = require('../utils/porcelain');
 const { TONES, getSiteConfig, saveSiteConfig } = require('../config/site');
 const {
-    FREE_KEY, MAX_PLANS, MAX_PERKS, getPlans, invalidatePlans, resolvePlan, publicPlan,
+    FREE_KEY, MAX_PLANS, MAX_PERKS, getPlans, invalidatePlans, resolvePlan, effectiveLimits, publicPlan,
 } = require('../config/plans');
 
 router.use(verifyToken, requireAdmin);
@@ -32,7 +33,8 @@ const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** The plan a user is on now (an ended or deleted paid plan counts as Free) */
 const planState = (u, plans) => {
     const { plan, expired } = resolvePlan(u, plans);
-    return { key: plan.key, name: plan.name, expired, maxProjects: plan.maxProjects ?? null, paid: plan.key !== FREE_KEY };
+    const limits = effectiveLimits(plan, u);
+    return { key: plan.key, name: plan.name, expired, maxProjects: limits.maxProjects, maxMembers: limits.maxMembers, overridden: limits.overridden, paid: plan.key !== FREE_KEY };
 };
 
 const formatUser = (u, plans) => {
@@ -50,6 +52,10 @@ const formatUser = (u, plans) => {
     expiredPlanName: state.expired ? held?.name || u.plan : null,
     projectCount: u.projectCount,
     maxProjects: state.maxProjects,
+    maxMembers: state.maxMembers,
+    limitOverrides: { maxProjects: state.overridden.maxProjects ? (u.limitOverrides.maxProjects < 0 ? 'unlimited' : u.limitOverrides.maxProjects) : null, maxMembers: state.overridden.maxMembers ? u.limitOverrides.maxMembers : null },
+    planProjects: plans.find((p) => p.key === state.key)?.maxProjects ?? null,
+    planMembers: plans.find((p) => p.key === state.key)?.maxMembers ?? null,
     isAdmin: isAdminUser(u),
     isActive: u.isActive,
     lastLoginAt: u.lastLoginAt,
@@ -113,7 +119,7 @@ router.get('/stats', async (req, res) => {
         const ending = plans.filter((p) => p.key !== FREE_KEY && p.durationDays > 0).map((p) => p.key);
 
         const [totalUsers, newUsers30d, newUsers7d, paidUsers, expiringSoon, pendingPayments, projects, unownedProjects, revenue,
-            feedbackNew, byPlan, revenueMonths, revenueTotal, revenueByPlan] = await Promise.all([
+            feedbackNew, errors24h, byPlan, revenueMonths, revenueTotal, revenueByPlan] = await Promise.all([
             User.countDocuments({}),
             User.countDocuments({ createdAt: { $gte: new Date(now - 30 * DAY) } }),
             User.countDocuments({ createdAt: { $gte: new Date(now - 7 * DAY) } }),
@@ -127,6 +133,7 @@ router.get('/stats', async (req, res) => {
                 { $group: { _id: null, total: { $sum: '$amount' }, count: { $sum: 1 } } },
             ]),
             Feedback.countDocuments({ status: 'new' }),
+            ErrorLog.countDocuments({ lastAt: { $gte: new Date(now - DAY) } }),
             // How many users hold each plan right now (ended plans are counted as Free below)
             User.aggregate([
                 { $group: { _id: { plan: '$plan', live: { $gt: ['$planExpiresAt', now] } }, n: { $sum: 1 } } },
@@ -165,6 +172,7 @@ router.get('/stats', async (req, res) => {
             expiringSoon,
             pendingPayments,
             feedbackNew,
+            errors24h,
             projects,
             unownedProjects,
             revenueThisMonth: revenue[0]?.total || 0,
@@ -621,6 +629,90 @@ router.put('/users/:id/status',
     }
 );
 
+/**
+ * GET /api/admin/users/:id/projects   the projects this person can open: their own and their team's, newest first
+ * GET /api/admin/projects/:id         one project, read-only (admins can look, not change). Each look is logged.
+ */
+router.get('/users/:id/projects', [param('id').isMongoId()], handleValidation, async (req, res) => {
+    try {
+        const user = await User.findById(req.params.id).select('organizationId name email');
+        if (!user) return res.status(404).json({ error: 'User not found' });
+        const filter = user.organizationId ? { $or: [{ userId: user._id }, { organizationId: user.organizationId }] } : { userId: user._id };
+        const projects = await FCRProject.find(filter)
+            .select('name year totalBoxes copiedCount isArchived updatedAt userId')
+            .populate('userId', 'name')
+            .sort({ updatedAt: -1 })
+            .limit(100)
+            .lean();
+        res.json({
+            projects: projects.map((p) => ({
+                id: p._id, name: p.name, year: p.year, boxes: p.totalBoxes || 0, copied: p.copiedCount || 0, archived: Boolean(p.isArchived),
+                owner: p.userId?.name || '', own: String(p.userId?._id) === String(user._id), updatedAt: p.updatedAt,
+            })),
+        });
+    } catch (error) {
+        console.error('Admin user projects error:', error);
+        res.status(500).json({ error: 'Failed to load the projects' });
+    }
+});
+
+router.get('/projects/:id', [param('id').isMongoId()], handleValidation, async (req, res) => {
+    try {
+        const p = await FCRProject.findById(req.params.id).populate('userId', 'name email').lean();
+        if (!p) return res.status(404).json({ error: 'Project not found' });
+        logAdmin(req, 'project.view', `Opened the project “${p.name}” (${p.year}) of ${p.userId?.email || 'an unknown owner'} (read-only)`);
+        const copied = p.copiedBoxes || {};
+        const log = p.copyLog || {};
+        res.json({
+            project: {
+                id: p._id, name: p.name, year: p.year, description: p.description || '', archived: Boolean(p.isArchived),
+                template: p.fcrTemplateName || null, updatedAt: p.updatedAt, createdAt: p.createdAt,
+                owner: p.userId ? { name: p.userId.name, email: p.userId.email } : null,
+                boxes: (p.processedData || []).map((b) => ({
+                    id: b.id, index: b.index, invoiceNo: b.invoiceNo, poNumbers: b.poNumbers, goods: b.goods, text: b.formattedText,
+                    edited: Boolean(b.edited), copied: Boolean(copied[b.id]),
+                    copiedBy: log[b.id]?.by || null, copiedAt: log[b.id]?.at || null,
+                    note: b.note?.text || null,
+                })),
+            },
+        });
+    } catch (error) {
+        console.error('Admin project view error:', error);
+        res.status(500).json({ error: 'Failed to load the project' });
+    }
+});
+
+/**
+ * PUT /api/admin/users/:id/limits  { maxProjects: number | 'unlimited' | null, maxMembers: number | null }
+ * Give one person more (or fewer) projects or team members than their plan, e.g. for a pilot user.
+ * null = follow the plan again. The plan itself, and everyone else, are unchanged.
+ */
+router.put('/users/:id/limits',
+    [
+        param('id').isMongoId(),
+        body('maxProjects').custom((v) => v === null || v === 'unlimited' || (Number.isInteger(v) && v >= 0 && v <= 10000))
+            .withMessage('Projects must be a whole number from 0 to 10000, "unlimited", or empty to follow the plan'),
+        body('maxMembers').custom((v) => v === null || (Number.isInteger(v) && v >= 1 && v <= 100))
+            .withMessage('Team members must be a whole number from 1 to 100, or empty to follow the plan'),
+    ],
+    handleValidation,
+    async (req, res) => {
+        try {
+            const user = await User.findById(req.params.id);
+            if (!user) return res.status(404).json({ error: 'User not found' });
+            const projects = req.body.maxProjects === 'unlimited' ? -1 : req.body.maxProjects;
+            user.limitOverrides = { maxProjects: projects, maxMembers: req.body.maxMembers };
+            await user.save();
+            const word = (v) => (v === null ? 'plan limit' : v === -1 ? 'unlimited' : v);
+            logAdmin(req, 'user.limits', `Set limits for ${user.email}: projects ${word(projects)}, team members ${word(req.body.maxMembers)}`);
+            res.json({ message: 'Limits saved', user: formatUser(user, await getPlans()) });
+        } catch (error) {
+            console.error('Admin user limits error:', error);
+            res.status(500).json({ error: 'Failed to save the limits' });
+        }
+    }
+);
+
 /** GET /api/admin/site -> { signupsOpen, announcement: { enabled, text, tone }, updatedAt, updatedBy } */
 router.get('/site', async (req, res) => {
     res.json(await getSiteConfig());
@@ -687,6 +779,53 @@ router.get('/activity', pageParams, handleValidation, async (req, res) => {
     } catch (error) {
         console.error('Admin activity error:', error);
         res.status(500).json({ error: 'Failed to load the activity' });
+    }
+});
+
+/**
+ * GET /api/admin/errors?page&limit    errors from the server and browsers, most recent first
+ * DELETE /api/admin/errors            clear them all
+ * DELETE /api/admin/errors/:id        clear one
+ */
+router.get('/errors', pageParams, handleValidation, async (req, res) => {
+    try {
+        const { page = 1, limit = 20 } = req.query;
+        const [items, total, last24h] = await Promise.all([
+            ErrorLog.find({}).sort({ lastAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
+            ErrorLog.countDocuments({}),
+            ErrorLog.countDocuments({ lastAt: { $gte: new Date(Date.now() - DAY) } }),
+        ]);
+        res.json({
+            items: items.map((e) => ({
+                id: e._id, source: e.source, message: e.message, stack: e.stack, where: e.where, status: e.status, count: e.count,
+                userEmail: e.userEmail, userAgent: e.userAgent, firstAt: e.firstAt, lastAt: e.lastAt,
+            })),
+            total, last24h, page, pages: Math.max(1, Math.ceil(total / limit)),
+        });
+    } catch (error) {
+        console.error('Admin errors error:', error);
+        res.status(500).json({ error: 'Failed to load the error log' });
+    }
+});
+
+router.delete('/errors', async (req, res) => {
+    try {
+        const { deletedCount } = await ErrorLog.deleteMany({});
+        logAdmin(req, 'errors.clear', `Cleared the error log (${deletedCount} entries)`);
+        res.json({ message: 'Cleared', deleted: deletedCount });
+    } catch (error) {
+        console.error('Clear errors error:', error);
+        res.status(500).json({ error: 'Failed to clear the error log' });
+    }
+});
+
+router.delete('/errors/:id', [param('id').isMongoId()], handleValidation, async (req, res) => {
+    try {
+        await ErrorLog.findByIdAndDelete(req.params.id);
+        res.json({ message: 'Deleted' });
+    } catch (error) {
+        console.error('Delete error entry error:', error);
+        res.status(500).json({ error: 'Failed to delete the entry' });
     }
 });
 

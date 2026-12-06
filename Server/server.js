@@ -13,6 +13,7 @@ dotenv.config();
 
 // Import config & routes
 const connectDB = require('./config/db');
+const { requireDb } = connectDB;
 const authRoutes = require('./routes/auth');
 const projectRoutes = require('./routes/projects');
 const orgRoutes = require('./routes/organizations');
@@ -20,6 +21,8 @@ const billingRoutes = require('./routes/billing');
 const adminRoutes = require('./routes/admin');
 const siteRoutes = require('./routes/site');
 const feedbackRoutes = require('./routes/feedback');
+const errorRoutes = require('./routes/errors');
+const { recordError, captureServerErrors } = require('./utils/errorLog');
 const { blockSuspended } = require('./middleware/blockSuspended');
 
 const app = express();
@@ -103,6 +106,15 @@ const feedbackLimiter = rateLimit({
     },
 });
 
+// Browsers report crashes; a broken page can repeat, so this is limited per visitor
+const errorReportLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    max: 60,
+    skip: () => !isProduction,
+    standardHeaders: true,
+    legacyHeaders: false,
+});
+
 // ===========================================
 // GENERAL MIDDLEWARE
 // ===========================================
@@ -125,6 +137,9 @@ app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 // ROUTES
 // ===========================================
 
+// Remember 5xx answers so admins can see what is failing (Admin → Activity → Errors)
+app.use('/api', captureServerErrors);
+
 // Health check (public)
 app.get('/api/health', (req, res) => {
     res.json({
@@ -135,6 +150,9 @@ app.get('/api/health', (req, res) => {
         environment: process.env.NODE_ENV || 'development',
     });
 });
+
+// Everything below needs the database: connect on demand, or answer 503 and try again next time
+app.use('/api', requireDb);
 
 // Auth routes (with auth-specific rate limiting)
 app.use('/api/auth', authLimiter, authRoutes);
@@ -148,6 +166,7 @@ app.use('/api/organizations', apiLimiter, blockSuspended, orgRoutes);
 // bKash billing (users) and the admin dashboard (site admins only)
 app.use('/api/site', apiLimiter, siteRoutes);
 app.use('/api/feedback', feedbackLimiter, feedbackRoutes);
+app.use('/api/errors', errorReportLimiter, errorRoutes);
 app.use('/api/billing', apiLimiter, billingRoutes);
 app.use('/api/admin', apiLimiter, adminRoutes);
 
@@ -170,7 +189,15 @@ app.use((err, req, res, next) => {
 app.use((error, req, res, next) => {
     console.error('Unhandled error:', error);
 
-    const statusCode = error.statusCode || 500;
+    const statusCode = error.statusCode || error.status || 500;
+    // Client mistakes such as a broken JSON body are not server errors: keep them out of the log
+    if (statusCode >= 500) {
+        res.locals.errorLogged = true;
+        recordError({
+            source: 'server', message: error.message, stack: error.stack, where: `${req.method} ${req.originalUrl}`, status: statusCode,
+            userEmail: req.user?.email || '', userAgent: req.headers['user-agent'],
+        });
+    }
     const message = process.env.NODE_ENV === 'production'
         ? 'Internal server error'
         : error.message;
@@ -194,8 +221,22 @@ app.use('*', (req, res) => {
 // START SERVER
 // ===========================================
 
+// On Vercel the platform calls `app` for each request, so there is nothing to listen on
+// and a database that is down for a moment must not stop the function.
+const ON_VERCEL = Boolean(process.env.VERCEL);
+
 const startServer = async () => {
-    await connectDB();
+    if (ON_VERCEL) {
+        connectDB().catch((error) => console.error('MongoDB is not reachable yet:', error.message));
+        return;
+    }
+    try {
+        await connectDB();
+    } catch (error) {
+        // Running on your own machine: a wrong MONGODB_URI should be loud
+        console.error('MongoDB connection error:', error);
+        process.exit(1);
+    }
 
     app.listen(PORT, () => {
         console.log(`\n🚀 FCR SaaS Server running on port ${PORT}`);
@@ -207,6 +248,12 @@ const startServer = async () => {
 };
 
 startServer().catch(console.error);
+
+// A crash that no route caught: log it (when the database is up) instead of dying silently
+process.on('unhandledRejection', (reason) => {
+    console.error('Unhandled promise rejection:', reason);
+    recordError({ source: 'server', message: reason?.message || String(reason), stack: reason?.stack, where: 'unhandledRejection' });
+});
 
 // Graceful shutdown
 const gracefulShutdown = async (signal) => {

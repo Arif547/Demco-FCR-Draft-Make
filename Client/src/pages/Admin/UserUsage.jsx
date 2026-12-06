@@ -1,8 +1,9 @@
 // src/pages/Admin/UserUsage.jsx - how one person uses the app: team, projects, boxes copied, days active
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, Loader } from 'lucide-react';
+import { AlertCircle, Eye, Loader } from 'lucide-react';
 import { adminApi } from '../../utils/api';
 import { fmtDate, timeAgo } from './adminFormat';
+import ProjectViewer from './ProjectViewer';
 
 const Stat = ({ label, value, hint }) => (
     <div className="rounded-lg border border-border bg-surface px-3 py-2.5">
@@ -45,25 +46,30 @@ const DaysChart = ({ series }) => {
 const UserUsage = ({ userId }) => {
     const [data, setData] = useState(null);
     const [error, setError] = useState(null);
+    const [projects, setProjects] = useState(null);
+    const [viewing, setViewing] = useState(null);
 
     useEffect(() => {
         let active = true;
         adminApi.getUserUsage(userId)
             .then((d) => active && setData(d))
             .catch((err) => active && setError(err.message));
+        adminApi.getUserProjects(userId)
+            .then((d) => active && setProjects(d.projects))
+            .catch(() => active && setProjects([]));
         return () => { active = false; };
     }, [userId]);
 
     if (error) return <p className="flex items-center gap-2 text-[13px] text-danger" role="alert"><AlertCircle className="h-4 w-4" /> {error}</p>;
     if (!data) return <p className="flex items-center gap-2 text-[13px] text-fg-muted"><Loader className="h-4 w-4 animate-spin" /> Loading usage…</p>;
 
-    const { team, projects, copies, activity } = data;
+    const { team, projects: own, copies, activity } = data;
     return (
         <div className="space-y-4">
             <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 <Stat label="Days active (30 d)" value={activity.activeDays30} hint={`${activity.activeDays7} in the last 7 days`} />
                 <Stat label="Boxes copied (30 d)" value={copies.last30} hint={`${copies.last7} in the last 7 days · ${copies.total} ever`} />
-                <Stat label="Own projects" value={projects.count} hint={`${projects.copied} of ${projects.boxes} boxes copied`} />
+                <Stat label="Own projects" value={own.count} hint={`${own.copied} of ${own.boxes} boxes copied`} />
                 <Stat label="Last copy" value={copies.lastAt ? timeAgo(copies.lastAt) : '—'} hint={activity.lastActiveAt ? `Last active ${timeAgo(activity.lastActiveAt)}` : 'Not tracked yet'} />
             </div>
 
@@ -85,19 +91,30 @@ const UserUsage = ({ userId }) => {
                             {team ? <>{team.name} <span className="text-fg-subtle">· {team.role} · {team.members} {team.members === 1 ? 'member' : 'members'}</span></> : <span className="text-fg-subtle">No team</span>}
                         </p>
                     </div>
-                    {projects.recent.length > 0 && (
-                        <div>
-                            <p className="field-label">Recent projects</p>
-                            <ul className="divide-y divide-border rounded-lg border border-border bg-surface text-[13px]">
-                                {projects.recent.map((p) => (
+                    <div>
+                        <p className="field-label">Projects they can open{projects ? ` (${projects.length})` : ''}</p>
+                        {!projects ? (
+                            <p className="text-[13px] text-fg-muted"><Loader className="mr-1 inline h-3.5 w-3.5 animate-spin" /> Loading…</p>
+                        ) : projects.length === 0 ? (
+                            <p className="text-[13px] text-fg-subtle">None yet.</p>
+                        ) : (
+                            <ul className="max-h-56 divide-y divide-border overflow-y-auto rounded-lg border border-border bg-surface text-[13px]">
+                                {projects.map((p) => (
                                     <li key={p.id} className="flex items-center justify-between gap-3 px-3 py-1.5">
-                                        <span className="min-w-0 truncate font-medium text-fg">{p.name} <span className="font-normal text-fg-subtle">{p.year}</span></span>
-                                        <span className="tabular shrink-0 text-fg-muted">{p.copied}/{p.boxes} · {timeAgo(p.updatedAt)}</span>
+                                        <span className="min-w-0 truncate font-medium text-fg">
+                                            {p.name} <span className="font-normal text-fg-subtle">{p.year}{p.own ? '' : ` · ${p.owner}’s`}{p.archived ? ' · archived' : ''}</span>
+                                        </span>
+                                        <span className="flex shrink-0 items-center gap-2">
+                                            <span className="tabular text-fg-muted">{p.copied}/{p.boxes} · {timeAgo(p.updatedAt)}</span>
+                                            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setViewing(p.id)} aria-label={`View ${p.name}, read-only`}>
+                                                <Eye /> View
+                                            </button>
+                                        </span>
                                     </li>
                                 ))}
                             </ul>
-                        </div>
-                    )}
+                        )}
+                    </div>
                     {copies.topProjects.length > 0 && (
                         <div>
                             <p className="field-label">Copied most in</p>
@@ -106,6 +123,7 @@ const UserUsage = ({ userId }) => {
                     )}
                 </div>
             </div>
+            {viewing && <ProjectViewer projectId={viewing} onClose={() => setViewing(null)} />}
         </div>
     );
 };

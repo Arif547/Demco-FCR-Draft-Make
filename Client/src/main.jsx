@@ -6,6 +6,9 @@ import { RouterProvider } from 'react-router'
 import { AuthProvider } from './context/AuthContext'
 import { ThemeProvider } from './context/ThemeContext'
 import ErrorBoundary from './components/common/ErrorBoundary'
+import { installErrorReporting } from './utils/reportError'
+
+installErrorReporting()
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>

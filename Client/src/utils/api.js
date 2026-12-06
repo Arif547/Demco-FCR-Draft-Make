@@ -261,6 +261,12 @@ export const adminApi = {
     getFeedback: (params) => apiFetch(`/admin/feedback${toQuery(params)}`),
     setFeedbackStatus: (id, status) => apiFetch(`/admin/feedback/${id}`, { method: 'PUT', body: JSON.stringify({ status }) }),
     deleteFeedback: (id) => apiFetch(`/admin/feedback/${id}`, { method: 'DELETE' }),
+    setUserLimits: (id, limits) => apiFetch(`/admin/users/${id}/limits`, { method: 'PUT', body: JSON.stringify(limits) }),
+    getUserProjects: (id) => apiFetch(`/admin/users/${id}/projects`),
+    getProjectReadOnly: (id) => apiFetch(`/admin/projects/${id}`),
+    getErrors: (params) => apiFetch(`/admin/errors${toQuery(params)}`),
+    clearErrors: () => apiFetch('/admin/errors', { method: 'DELETE' }),
+    deleteError: (id) => apiFetch(`/admin/errors/${id}`, { method: 'DELETE' }),
     getUserUsage: (id) => apiFetch(`/admin/users/${id}/usage`),
 
     // Old projects nobody owns: { projects: [{ id, name, year, boxes, copied, createdAt, updatedAt }] }
