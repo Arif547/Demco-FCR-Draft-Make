@@ -1,9 +1,257 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { Upload, Download, Search, X, RotateCcw, Save, Eye, FileText, AlertCircle, CheckCircle, Loader, Database, Copy, Check, Calendar } from 'lucide-react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
+import {
+    Upload, Download, Search, X, RotateCcw, Save, Eye, AlertCircle, CheckCircle, Loader, Database,
+    Copy, Check, Calendar, Info, Eraser, Undo2, FileSpreadsheet, ChevronRight, Pencil,
+    Keyboard, ArrowDownToLine, Cloud, CloudOff, HardDrive, History, FilePlus, FileText,
+} from 'lucide-react';
 import Papa from 'papaparse';
+import * as XLSX from 'xlsx';
+import { projectsApi } from './utils/api';
+import { useAuth } from './context/AuthContext';
+import { Link } from 'react-router';
+import { INPUT_DATE_ORDERS, processCSVData, REQUIRED_COLUMNS } from './utils/formatters';
+import { applyColumnMapping, describeMapping, matchColumns, saveMatches } from './utils/columnMatching';
+import ColumnMatcher from './components/fcr/ColumnMatcher';
+import useBoxKeyboard, { ACTIVE_BOX_CLASSES } from './hooks/useBoxKeyboard';
+import { useCommands, usePageCommands } from './context/commands';
+import KeyboardHint from './components/command/KeyboardHint';
+import { draftKeyFor, readDraft, writeDraft, clearDraft } from './utils/draftStorage';
+import { findFcrTemplate, getFcrTemplates, STANDARD_TEMPLATE_NAME } from './utils/fcrTemplates';
+import { checkRows } from './utils/dataChecks';
+import DataCheckPanel from './components/fcr/DataCheckPanel';
+import InvoiceReuseNote from './components/fcr/InvoiceReuseNote';
+import PorcelainNote from './components/fcr/PorcelainNote';
+import useSavedRecycled from './hooks/useSavedRecycled';
+import usePorcelainTexts from './hooks/usePorcelainTexts';
+import BoxTextEditor from './components/fcr/BoxTextEditor';
+import { applyBoxEdit, countEditedBoxes } from './utils/boxEdits';
+
+// Sample files users can download to see the expected format (served from Client/public/samples)
+const SAMPLE_FILES = [
+    { label: 'CSV', href: '/samples/FCR_Sample.csv' },
+    { label: 'Excel', href: '/samples/FCR_Sample.xlsx' },
+];
+
+const isExcelFile = (file) => /\.(xlsx|xls)$/i.test(file.name);
+
+// Excel date cell -> "YYYY-MM-DD" (the same text shape the CSV path produces)
+const excelDateToString = (d) => {
+    // Excel dates arrive as local midnight; +12h guards against serials that are a few seconds short
+    const safe = new Date(d.getTime() + 12 * 60 * 60 * 1000);
+    const mm = String(safe.getMonth() + 1).padStart(2, '0');
+    const dd = String(safe.getDate()).padStart(2, '0');
+    return `${safe.getFullYear()}-${mm}-${dd}`;
+};
+
+// Read the first sheet of an Excel workbook into { headers, rows } with string values
+const readExcelFile = async (file) => {
+    const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array', cellDates: true });
+    const sheet = workbook.Sheets[workbook.SheetNames[0]];
+    if (!sheet) return { headers: [], rows: [] };
+
+    const headerRow = XLSX.utils.sheet_to_json(sheet, { header: 1, blankrows: false })[0] || [];
+    const headers = headerRow.map((h) => String(h ?? '').trim()).filter(Boolean);
+
+    const rows = XLSX.utils
+        .sheet_to_json(sheet, { raw: true, defval: '', blankrows: false })
+        .map((row) => {
+            const clean = {};
+            Object.entries(row).forEach(([key, value]) => {
+                clean[String(key).trim()] = value instanceof Date ? excelDateToString(value) : String(value ?? '').trim();
+            });
+            return clean;
+        })
+        .filter((row) => Object.values(row).some((v) => v !== ''));
+
+    return { headers, rows };
+};
+
+const DATE_ORDER_KEY = 'fcr-date-order';
+
+const timeLabel = (ts) => new Date(ts).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+
+// Small "where is my work saved" indicator for the page toolbar
+const SaveStatus = ({ hasData, linked, cloudDirty, syncState, onRetry }) => {
+    if (!hasData) return null;
+    let dot = 'bg-fg-subtle';
+    let Icon = HardDrive;
+    let text = 'Saved on this device';
+    let title = 'Your draft is kept in this browser. Save it as a project to keep it in the cloud.';
+
+    if (linked && cloudDirty) {
+        dot = 'bg-warning';
+        Icon = CloudOff;
+        text = 'Unsaved changes';
+        title = 'The data was processed again. Click Update to save it to the project.';
+    } else if (linked && syncState === 'saving') {
+        Icon = Cloud;
+        text = 'Saving…';
+        title = 'Saving to the cloud';
+    } else if (linked && syncState === 'error') {
+        dot = 'bg-danger';
+        Icon = CloudOff;
+        text = "Couldn't save";
+        title = 'The last change could not be saved to the cloud. Your draft is still kept on this device.';
+    } else if (linked) {
+        dot = 'bg-success';
+        Icon = Cloud;
+        text = 'Saved';
+        title = 'Every change is saved to the project automatically';
+    }
+
+    return (
+        <span className="inline-flex items-center gap-2 text-[13px] text-fg-muted" title={title} role="status">
+            <span className={`status-dot ${dot} ${syncState === 'saving' && linked ? 'animate-pulse' : ''}`} aria-hidden="true" />
+            <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{text}</span>
+            {linked && syncState === 'error' && (
+                <button type="button" onClick={onRetry} className="btn btn-ghost btn-sm -my-1 h-7 px-2 text-fg">
+                    Retry
+                </button>
+            )}
+        </span>
+    );
+};
+
+// The card of the step the user is on stands out in both themes
+const CURRENT_CARD = 'border-accent/50 ring-1 ring-accent/30';
+
+/** Number in a circle: blue when it is the step to do now, a green check when done, grey when later */
+const StepBadge = ({ step, state }) => (
+    <span
+        className={`tabular flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-[13px] font-semibold ${
+            state === 'current'
+                ? 'bg-accent text-white dark:text-black'
+                : state === 'done'
+                    ? 'bg-success-soft text-success'
+                    : 'border border-border-strong text-fg-subtle'
+        }`}
+        aria-hidden="true"
+    >
+        {state === 'done' ? <Check className="h-4 w-4" /> : step}
+    </span>
+);
+
+const StepHeader = ({ id, step, state = 'todo', title, description, aside }) => (
+    <div className="card-header flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 items-start gap-3">
+            <StepBadge step={step} state={state} />
+            <div className="min-w-0">
+                <h2 id={id} className={`heading-sm ${state === 'todo' ? 'text-fg-muted' : ''}`}>
+                    <span className="sr-only">Step {step}{state === 'done' ? ' (done)' : state === 'current' ? ' (now)' : ''}: </span>
+                    {title}
+                </h2>
+                {description && <p className="copy mt-0.5">{description}</p>}
+            </div>
+        </div>
+        {aside}
+    </div>
+);
+
+/** The three steps at the top of the page; click one to jump to it */
+const FlowSteps = ({ stage, steps }) => (
+    <nav aria-label="Steps" className="mb-8">
+        <ol className="grid grid-cols-3 gap-2">
+            {steps.map((s, i) => {
+                const n = i + 1;
+                const state = n === stage ? 'current' : n < stage ? 'done' : 'todo';
+                return (
+                    <li key={s.title}>
+                        <a
+                            href={`#${s.anchor}`}
+                            onClick={(e) => {
+                                e.preventDefault();
+                                document.getElementById(s.anchor)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                            }}
+                            aria-current={state === 'current' ? 'step' : undefined}
+                            className={`flex h-full flex-col items-start gap-2 rounded-lg border px-2.5 py-2.5 transition-colors sm:flex-row sm:items-center sm:gap-3 sm:px-3.5 sm:py-3 ${
+                                state === 'current'
+                                    ? 'border-accent/50 bg-accent-soft'
+                                    : 'border-border bg-surface hover:border-border-strong'
+                            }`}
+                        >
+                            <StepBadge step={n} state={state} />
+                            <span className="w-full min-w-0">
+                                <span className={`block text-[13px] font-medium sm:text-sm ${state === 'todo' ? 'text-fg-muted' : 'text-fg'}`}>
+                                    {s.title}
+                                </span>
+                                <span className="hidden truncate text-[12px] text-fg-muted sm:block">{s.hint}</span>
+                            </span>
+                        </a>
+                    </li>
+                );
+            })}
+        </ol>
+    </nav>
+);
+
+// "Dates in your file": how to read short dates like 05/01/2026, chosen before uploading
+const DateOrderPicker = ({ value, onChange, dates, needsReprocess }) => {
+    let hint = 'Excel date cells and 2026-01-15 are always read correctly.';
+    if (dates && value === 'auto') {
+        if (dates.detected === 'DMY' || dates.detected === 'MDY') {
+            hint = `Detected in this file: ${dates.detected === 'DMY' ? 'day first' : 'month first'}.`;
+        } else if (dates.detected === 'mixed') {
+            hint = 'This file mixes both. Reading day first.';
+        } else if (dates.hasShortDates) {
+            hint = 'Couldn’t tell from this file. Reading day first; pick one if that’s wrong.';
+        }
+    }
+
+    return (
+        <div className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-2">
+            <span id="fcr-date-order-label" className="text-[13px] font-medium text-fg">Dates in your file</span>
+            <div className="segmented" role="group" aria-labelledby="fcr-date-order-label">
+                {INPUT_DATE_ORDERS.map((o) => (
+                    <button key={o.id} type="button" aria-pressed={value === o.id} onClick={() => onChange(o.id)}>
+                        {o.id === 'auto' ? 'Detect' : o.label}
+                        {o.example && <span className="ml-1.5 font-mono text-[11px] font-normal text-fg-subtle">{o.example}</span>}
+                    </button>
+                ))}
+            </div>
+            <span className={`text-[12px] ${needsReprocess ? 'text-warning' : 'text-fg-subtle'}`} role="status">
+                {needsReprocess ? 'Changed. Click Process data again to use it.' : hint}
+            </span>
+        </div>
+    );
+};
 
 const FCRDraftGenerator = () => {
+    // Team FCR formats from Settings > FCR format: Standard plus named templates
+    const { organization, user } = useAuth();
+    const fcrTemplates = useMemo(() => getFcrTemplates(organization), [organization]);
+    // The format picked for the next "Process" (null = Standard)
+    const [templateId, setTemplateId] = useState(null);
+    // The format that made the current boxes: { id, name } (saved with the project)
+    const [processedTemplate, setProcessedTemplate] = useState(null);
+    const selectedTemplate = findFcrTemplate(fcrTemplates, templateId) || fcrTemplates[0];
+    // Recycled PO list saved in the PO Processor: picks the porcelain line of each box
+    const recycledPOs = useSavedRecycled();
+    const { texts: porcelainTexts } = usePorcelainTexts();
     const [inputData, setInputData] = useState(null);
+    // How short dates (05/01/2026) are written in the uploaded file. Kept on this device.
+    const [dateOrder, setDateOrder] = useState(() => {
+        try {
+            const saved = localStorage.getItem(DATE_ORDER_KEY);
+            return INPUT_DATE_ORDERS.some((o) => o.id === saved) ? saved : 'auto';
+        } catch {
+            return 'auto';
+        }
+    });
+    // The date order the current boxes were processed with
+    const [processedDateOrder, setProcessedDateOrder] = useState(null);
+    // "Match your columns": the upload waiting for the user to confirm column matches
+    const [columnMatch, setColumnMatch] = useState(null);
+    // Columns of the loaded file that were matched under another name ([{ target, source }])
+    const [matchedColumns, setMatchedColumns] = useState([]);
+    const lastUpload = useRef(null);
+    // The box whose text is being edited by hand (null = none)
+    const [editingId, setEditingId] = useState(null);
+    // Problems in the uploaded rows for the chosen format (blank cells, unreadable dates, duplicates)
+    const dataCheck = useMemo(
+        () => (inputData ? checkRows(inputData, selectedTemplate, { dateOrder }) : null),
+        [inputData, selectedTemplate, dateOrder]
+    );
     const [processedData, setProcessedData] = useState(null);
     const [isProcessing, setIsProcessing] = useState(false);
     const [logs, setLogs] = useState([]);
@@ -18,17 +266,46 @@ const FCRDraftGenerator = () => {
     const [savedProjects, setSavedProjects] = useState([]);
     const [currentProject, setCurrentProject] = useState(null);
     const [notification, setNotification] = useState(null);
+    // Invoices in the uploaded sheet that are already in another saved project
+    const [reusedInvoices, setReusedInvoices] = useState([]);
+    const currentProjectId = currentProject?._id || null;
+
+    useEffect(() => {
+        const invoiceNos = [...new Set(
+            (inputData || []).map((row) => String(row['Invoice No'] ?? '').trim()).filter(Boolean)
+        )].slice(0, 5000);
+        if (invoiceNos.length === 0) {
+            setReusedInvoices([]);
+            return undefined;
+        }
+        let cancelled = false;
+        projectsApi
+            .invoiceLookup(invoiceNos, currentProjectId)
+            .then(({ matches }) => !cancelled && setReusedInvoices(matches || []))
+            // Only a hint: if the check fails, say nothing
+            .catch(() => !cancelled && setReusedInvoices([]));
+        return () => {
+            cancelled = true;
+        };
+    }, [inputData, currentProjectId]);
     const searchInputRef = useRef(null);
+    // Presentation only: lets the upload zone show the selected file's name
+    const fileInputRef = useRef(null);
 
-    // API endpoints - adjust these to match your backend URL
-    const API_BASE = 'https://demco-fcr-server.vercel.app/api';
+    // ---- Auto-save --------------------------------------------------------
+    // 1) The whole draft is kept in localStorage (per user) so a refresh never loses work.
+    // 2) When the draft is linked to a saved project, copy status / name / year are saved
+    //    to the server as they change. If the data was re-processed after linking, the
+    //    cloud copy is out of date ("cloudDirty") until the user clicks Update.
+    const draftKey = draftKeyFor(user?.id);
+    const [fileName, setFileName] = useState(null);
+    const [cloudDirty, setCloudDirty] = useState(false);
+    const [syncState, setSyncState] = useState('idle'); // idle | saving | saved | error
+    const [restoredAt, setRestoredAt] = useState(null);
+    const [localSaveIssue, setLocalSaveIssue] = useState(null);
+    const draftRestored = useRef(false);
+    const pendingSyncs = useRef(0);
 
-    // Required columns for FCR data
-    const requiredColumns = [
-        'EXP Serial', 'Invoice Date', 'Entry Date', 'Date of Contact',
-        'Description', 'PO Numbers', 'Invoice No', 'AD Code', 'EXP Year',
-        'Lc Contact', 'Country short code', 'Goods'
-    ];
 
     // Notification system (SweetAlert-like)
     const showNotification = (message, type = 'info', duration = 5000) => {
@@ -46,52 +323,176 @@ const FCRDraftGenerator = () => {
         setLogs(prev => [...prev, { message, type, timestamp }]);
     }, []);
 
-    // Formatting functions
-    const formatExpSerial = (expSerial) => {
+    // Restore the saved draft once we know who the user is
+    useEffect(() => {
+        if (!draftKey || draftRestored.current) return;
+        draftRestored.current = true;
+        const draft = readDraft(draftKey);
+        if (!draft) return;
+
+        setInputData(draft.inputData || null);
+        setProcessedData(draft.processedData || null);
+        setCopiedBoxes(draft.copiedBoxes || {});
+        setProjectName(draft.projectName || '');
+        if (draft.projectYear) setProjectYear(draft.projectYear);
+        setFileName(draft.fileName || null);
+        setCurrentProject(draft.currentProject || null);
+        setCloudDirty(Boolean(draft.cloudDirty));
+        setTemplateId(draft.templateId || null);
+        setProcessedTemplate(draft.processedTemplate || null);
+        setRestoredAt(draft.savedAt || Date.now());
+        addLog('Restored your draft from this device', 'success');
+
+        // Linked project: the server is the source of truth for copy status (teammates may have copied)
+        if (draft.currentProject?._id && !draft.cloudDirty) {
+            projectsApi
+                .getById(draft.currentProject._id)
+                .then((full) => {
+                    setCopiedBoxes(full.copiedBoxes || {});
+                    setSyncState('saved');
+                })
+                .catch(() => {
+                    // Project deleted or unreachable: keep the local copy, unlink it
+                    setCurrentProject(null);
+                    addLog('Saved project could not be reached; working from the local draft', 'error');
+                });
+        }
+    }, [draftKey, addLog]);
+
+    // Save the draft locally (debounced) whenever it changes
+    useEffect(() => {
+        if (!draftKey || !draftRestored.current) return undefined;
+        const timer = setTimeout(() => {
+            const result = writeDraft(draftKey, {
+                inputData,
+                processedData,
+                copiedBoxes,
+                projectName,
+                projectYear,
+                fileName,
+                cloudDirty,
+                templateId,
+                processedTemplate,
+                currentProject: currentProject
+                    ? { _id: currentProject._id, name: currentProject.name, year: currentProject.year }
+                    : null,
+            });
+            setLocalSaveIssue(
+                result === 'failed'
+                    ? 'This draft is too large to keep on this device. Save it as a project.'
+                    : result === 'saved-without-source'
+                        ? 'Draft saved without the original file rows (too large). Boxes and progress are kept.'
+                        : null
+            );
+        }, 400);
+        return () => clearTimeout(timer);
+    }, [draftKey, inputData, processedData, copiedBoxes, projectName, projectYear, fileName, cloudDirty, templateId, processedTemplate, currentProject]);
+
+    // A picked template that was deleted in Settings falls back to Standard
+    useEffect(() => {
+        if (organization && templateId && !findFcrTemplate(fcrTemplates, templateId)) setTemplateId(null);
+    }, [organization, fcrTemplates, templateId]);
+
+    // Which template made these boxes, as stored on the project
+    const templateFields = () => ({
+        fcrTemplateId: processedTemplate?.id || null,
+        fcrTemplateName: processedTemplate?.id ? processedTemplate.name : null,
+    });
+
+    // Run a server write for the linked project and track its status
+    const syncToCloud = async (write) => {
+        pendingSyncs.current += 1;
+        setSyncState('saving');
         try {
-            const cleanSerial = parseInt(parseFloat(expSerial), 10);
-            return cleanSerial.toString().padStart(6, '0');
-        } catch {
-            return String(expSerial || '');
+            await write();
+            pendingSyncs.current -= 1;
+            if (pendingSyncs.current === 0) setSyncState('saved');
+        } catch (err) {
+            pendingSyncs.current -= 1;
+            setSyncState('error');
+            addLog(`Auto-save failed: ${err.message}`, 'error');
         }
     };
 
-    const formatDate = (dateStr) => {
-        try {
-            if (!dateStr || dateStr === '') return '';
-            const date = new Date(dateStr);
-            if (isNaN(date.getTime())) return String(dateStr);
+    const canSyncToCloud = Boolean(currentProject?._id) && !cloudDirty;
 
-            const day = date.getDate().toString().padStart(2, '0');
-            const month = (date.getMonth() + 1).toString().padStart(2, '0');
-            const year = date.getFullYear();
-            return `${day}-${month}-${year}`;
-        } catch {
-            return String(dateStr || '');
-        }
+    const syncCopyStatus = (boxId, isCopied) => {
+        if (!canSyncToCloud) return;
+        const projectId = currentProject._id;
+        syncToCloud(() => projectsApi.updateCopyStatus(projectId, boxId, isCopied));
     };
 
-    const formatNumber = (value) => {
-        try {
-            if (!value || value === '') return '';
-            const num = parseFloat(value);
-            if (isNaN(num)) return String(value);
-            return Number.isInteger(num) ? num.toString() : num.toString();
-        } catch {
-            return String(value || '');
-        }
+    // Name / year edits on a linked project are saved after a short pause
+    useEffect(() => {
+        if (!currentProject?._id) return undefined;
+        const name = projectName.trim();
+        const year = parseInt(projectYear, 10);
+        const changed = name !== currentProject.name || year !== Number(currentProject.year);
+        if (!changed || !name || !(year >= 2000 && year <= 2099)) return undefined;
+
+        const projectId = currentProject._id;
+        const timer = setTimeout(() => {
+            syncToCloud(async () => {
+                const updated = await projectsApi.update(projectId, { name, year });
+                setCurrentProject((prev) => (prev?._id === projectId ? { ...prev, name: updated.name, year: updated.year } : prev));
+            });
+        }, 800);
+        return () => clearTimeout(timer);
+        // eslint-disable-next-line react-hooks/exhaustive-deps -- syncToCloud is stable in behaviour
+    }, [projectName, projectYear, currentProject?._id, currentProject?.name, currentProject?.year]);
+
+    // Warn before leaving while a cloud save is still in flight
+    useEffect(() => {
+        if (syncState !== 'saving') return undefined;
+        const onBeforeUnload = (e) => {
+            e.preventDefault();
+            e.returnValue = '';
+        };
+        window.addEventListener('beforeunload', onBeforeUnload);
+        return () => window.removeEventListener('beforeunload', onBeforeUnload);
+    }, [syncState]);
+
+    // "New draft" button: confirm only when the current work would be lost
+    const startNewDraft = () => {
+        const unsaved = (processedData || inputData) && (!currentProject?._id || cloudDirty);
+        if (unsaved && !window.confirm('This draft is not saved as a project. Start a new draft and discard it?')) return;
+        discardDraft();
     };
+
+    // Start over: forget the local draft and clear the page
+    const discardDraft = () => {
+        clearDraft(draftKey);
+        setInputData(null);
+        setProcessedData(null);
+        setCopiedBoxes({});
+        setProjectName('');
+        setProjectYear(new Date().getFullYear().toString());
+        setFileName(null);
+        setCurrentProject(null);
+        setCloudDirty(false);
+        setProcessedTemplate(null);
+        setProcessedDateOrder(null);
+        setMatchedColumns([]);
+        setColumnMatch(null);
+        lastUpload.current = null;
+        setEditingId(null);
+        setSyncState('idle');
+        setRestoredAt(null);
+        setLastCopiedBoxId(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        addLog('Draft discarded', 'info');
+        showNotification('Draft discarded', 'info', 2500);
+    };
+
+
 
     // Load saved projects from MongoDB
     const loadProjects = async () => {
         try {
             setIsLoading(true);
-            const response = await fetch(`${API_BASE}/projects`);
-            if (response.ok) {
-                const projects = await response.json();
-                setSavedProjects(projects);
-            }
-        } catch (error) {
+            const data = await projectsApi.getAll({ limit: 6, sort: 'updatedAt', order: 'desc' });
+            setSavedProjects(data.projects || []);
+        } catch {
             addLog('Failed to load saved projects', 'error');
             showNotification('Failed to load saved projects', 'error');
         } finally {
@@ -112,32 +513,20 @@ const FCRDraftGenerator = () => {
             setIsSaving(true);
             const projectData = {
                 name: projectName.trim(),
-                year: parseInt(projectYear), // Ensure year is saved as number
+                year: parseInt(projectYear),
                 processedData,
                 copiedBoxes,
-                createdAt: new Date(),
-                updatedAt: new Date()
+                ...templateFields(),
             };
 
-            const response = await fetch(`${API_BASE}/projects`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify(projectData)
-            });
-
-            if (response.ok) {
-                const savedProject = await response.json();
-                setCurrentProject(savedProject);
-                const successMsg = `Project "${projectName}" (${projectYear}) saved successfully!`;
-                addLog(successMsg, 'success');
-                showNotification(successMsg, 'success');
-                loadProjects(); // Refresh the projects list
-            } else {
-                const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
-                throw new Error(errorData.error || 'Failed to save project');
-            }
+            const savedProject = await projectsApi.create(projectData);
+            setCurrentProject(savedProject);
+            setCloudDirty(false);
+            setSyncState('saved');
+            const successMsg = `Project "${projectName}" (${projectYear}) saved successfully!`;
+            addLog(successMsg, 'success');
+            showNotification(successMsg, 'success');
+            loadProjects();
         } catch (error) {
             const errorMsg = `Failed to save project: ${error.message}`;
             addLog(errorMsg, 'error');
@@ -158,31 +547,20 @@ const FCRDraftGenerator = () => {
             setIsSaving(true);
             const updateData = {
                 name: projectName.trim(),
-                year: parseInt(projectYear), // Ensure year is saved as number
+                year: parseInt(projectYear),
                 processedData,
                 copiedBoxes,
-                updatedAt: new Date()
+                ...templateFields(),
             };
 
-            const response = await fetch(`${API_BASE}/projects/${currentProject._id}`, {
-                method: 'PUT',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify(updateData)
-            });
-
-            if (response.ok) {
-                const updatedProject = await response.json();
-                setCurrentProject(updatedProject);
-                const successMsg = `Project "${projectName}" (${projectYear}) updated successfully!`;
-                addLog(successMsg, 'success');
-                showNotification(successMsg, 'success');
-                loadProjects(); // Refresh the projects list
-            } else {
-                const errorData = await response.json().catch(() => ({ error: 'Unknown error' }));
-                throw new Error(errorData.error || 'Failed to update project');
-            }
+            const updatedProject = await projectsApi.update(currentProject._id, updateData);
+            setCurrentProject(updatedProject);
+            setCloudDirty(false);
+            setSyncState('saved');
+            const successMsg = `Project "${projectName}" (${projectYear}) updated successfully!`;
+            addLog(successMsg, 'success');
+            showNotification(successMsg, 'success');
+            loadProjects();
         } catch (error) {
             const errorMsg = `Failed to update project: ${error.message}`;
             addLog(errorMsg, 'error');
@@ -201,9 +579,38 @@ const FCRDraftGenerator = () => {
         const file = event.target.files[0];
         if (!file) return;
 
+        // Shared by the CSV and Excel paths: match the headers, then load the rows
+        const acceptRows = (rows, headers) => {
+            if (!rows || rows.length === 0) {
+                throw new Error('No valid data found in file');
+            }
+
+            const raw = { fileName: file.name, headers, rows };
+            const { mapping, how, needsReview } = matchColumns(headers);
+            if (needsReview) {
+                // Some columns are named differently: ask before loading
+                setColumnMatch({ ...raw, mapping, how });
+                addLog('Some columns are named differently. Check the matches.', 'info');
+                return;
+            }
+            loadMatchedRows(raw, mapping);
+        };
+
         try {
             setLogs([]);
             addLog(`Reading file: ${file.name}`);
+
+            if (isExcelFile(file)) {
+                try {
+                    const { headers, rows } = await readExcelFile(file);
+                    addLog(`Read Excel sheet with ${rows.length} rows`);
+                    acceptRows(rows, headers);
+                } catch (error) {
+                    addLog(`Error: ${error.message}`, 'error');
+                    showNotification(`Error: ${error.message}`, 'error');
+                }
+                return;
+            }
 
             Papa.parse(file, {
                 header: true,
@@ -213,27 +620,7 @@ const FCRDraftGenerator = () => {
                 delimitersToGuess: [',', ';', '\t', '|'],
                 complete: (results) => {
                     try {
-                        if (!results.data || results.data.length === 0) {
-                            throw new Error('No valid data found in file');
-                        }
-
-                        const headers = results.meta.fields || [];
-                        const missingColumns = requiredColumns.filter(col => !headers.includes(col));
-
-                        if (missingColumns.length > 0) {
-                            throw new Error(`Missing required columns: ${missingColumns.join(', ')}`);
-                        }
-
-                        addLog(`Successfully loaded ${results.data.length} records`);
-                        showNotification(`Successfully loaded ${results.data.length} records`, 'success');
-                        setInputData(results.data);
-
-                        // Auto-set project name from filename if not already set
-                        if (!projectName) {
-                            const fileName = file.name.replace(/\.[^/.]+$/, "");
-                            setProjectName(fileName);
-                        }
-
+                        acceptRows(results.data, results.meta.fields || []);
                     } catch (error) {
                         addLog(`Error: ${error.message}`, 'error');
                         showNotification(`Error: ${error.message}`, 'error');
@@ -253,6 +640,72 @@ const FCRDraftGenerator = () => {
         }
     };
 
+    // Save a hand edit to one box (text = null restores the generated text).
+    // A linked, up-to-date project is saved on the server first, so a failed save shows in the editor.
+    const saveBoxEdit = async (item, text) => {
+        if (canSyncToCloud) {
+            const projectId = currentProject._id;
+            setSyncState('saving');
+            try {
+                await projectsApi.updateBox(projectId, item.id, text === null ? { restore: true } : { text });
+                setSyncState('saved');
+            } catch (err) {
+                setSyncState('error');
+                throw err;
+            }
+        }
+        setProcessedData((prev) => prev.map((b) => (b.id === item.id ? applyBoxEdit(b, text) : b)));
+        setEditingId(null);
+        const msg = text === null ? `Box ${item.index}: original text restored` : `Box ${item.index} edited`;
+        addLog(msg, 'success');
+        showNotification(msg, 'success', 2000);
+    };
+
+    const removeEmptyRows = () => {
+        if (!dataCheck?.emptyRows.length) return;
+        const drop = new Set(dataCheck.emptyRows);
+        const count = drop.size;
+        setInputData((rows) => rows.filter((_, i) => !drop.has(i)));
+        addLog(`Removed ${count} empty ${count === 1 ? 'row' : 'rows'}`, 'success');
+        showNotification(`Removed ${count} empty ${count === 1 ? 'row' : 'rows'}`, 'success', 2500);
+    };
+
+    // Load uploaded rows once every required column is matched to a column in the file
+    const loadMatchedRows = (raw, mapping) => {
+        const rows = applyColumnMapping(raw.rows, mapping);
+        lastUpload.current = { ...raw, mapping };
+        setColumnMatch(null);
+        setMatchedColumns(describeMapping(mapping));
+        addLog(`Successfully loaded ${rows.length} records`);
+        showNotification(`Successfully loaded ${rows.length} records`, 'success');
+        setInputData(rows);
+        setFileName(raw.fileName);
+
+        // Auto-set project name from filename if not already set
+        if (!projectName) {
+            setProjectName(raw.fileName.replace(/\.[^/.]+$/, ''));
+        }
+    };
+
+    const confirmColumnMatch = (mapping, remember) => {
+        if (remember) saveMatches(mapping);
+        loadMatchedRows(columnMatch, mapping);
+    };
+
+    const cancelColumnMatch = () => {
+        setColumnMatch(null);
+        if (fileInputRef.current) fileInputRef.current.value = '';
+        addLog('Upload cancelled', 'info');
+    };
+
+    // Re-open the matcher for the file that is loaded now
+    const changeColumnMatch = () => {
+        const raw = lastUpload.current;
+        if (!raw) return;
+        const { how } = matchColumns(raw.headers);
+        setColumnMatch({ ...raw, how: Object.fromEntries(Object.entries(how).map(([k, v]) => [k, v === 'exact' ? 'exact' : 'suggested'])) });
+    };
+
     const processData = () => {
         if (!inputData) {
             const errorMsg = 'Please upload a data file first';
@@ -261,52 +714,34 @@ const FCRDraftGenerator = () => {
             return;
         }
 
+        // Processing makes the text again from the file, so hand edits would be lost
+        const editedCount = countEditedBoxes(processedData);
+        if (
+            editedCount > 0 &&
+            !window.confirm(
+                `${editedCount} ${editedCount === 1 ? 'box was' : 'boxes were'} edited by hand. Processing again replaces ${editedCount === 1 ? 'it' : 'them'} with text from the file. Continue?`
+            )
+        ) {
+            return;
+        }
+
         setIsProcessing(true);
+        setEditingId(null);
         addLog('Starting FCR data processing');
 
         try {
-            const processed = inputData.map((row, index) => {
-                const expSerial = formatExpSerial(row['EXP Serial']);
-                const invoiceDate = formatDate(row['Invoice Date']);
-                const entryDate = formatDate(row['Entry Date']);
-                const contactDate = formatDate(row['Date of Contact']);
-                const invoiceNo = formatNumber(row['Invoice No']);
-                const adCode = formatNumber(row['AD Code']);
-                const expYear = formatNumber(row['EXP Year']);
-
-                const boxId = `box_${index}`;
-
-                return {
-                    id: boxId,
-                    index: index + 1,
-                    description: row['Description'] || '',
-                    poNumbers: row['PO Numbers'] || '',
-                    goods: row['Goods'] || '',
-                    invoiceNo,
-                    invoiceDate,
-                    adCode,
-                    expSerial,
-                    expYear,
-                    entryDate,
-                    lcContact: row['Lc Contact'] || '',
-                    contactDate,
-                    countryCode: row['Country short code'] || '',
-                    formattedText: `100% PORCELAIN TABLEWARE
-ORDER NO. : ${row['PO Numbers'] || ''}
-DESCRIPTION OF GOODS. : ${row['Goods'] || ''}
-INVOICE NO. : ${invoiceNo}
-DATE: ${invoiceDate}
-EXP NO. : ${adCode}/${expSerial}/${expYear}
-DATE: ${entryDate}
-CONTRACT NO. : ${row['Lc Contact'] || ''}
-DATE: ${contactDate}
-H. S. CODE: 6911.10.00
-COUNTRY: ${row['Country short code'] || ''}`
-                };
-            });
-
+            const processed = processCSVData(inputData, selectedTemplate, { dateOrder, recycledPOs, porcelainTexts });
+            setProcessedDateOrder(dateOrder);
             setProcessedData(processed);
-            const successMsg = `Successfully processed ${processed.length} records`;
+            setProcessedTemplate({ id: selectedTemplate.id, name: selectedTemplate.name });
+            setRestoredAt(null);
+            // A linked project now has different data than the server: hold cloud saves until Update
+            if (currentProject) setCloudDirty(true);
+            // Take the user straight to the boxes (step 3) once they are drawn
+            setTimeout(() => {
+                document.getElementById('step-review')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }, 80);
+            const successMsg = `Processed ${processed.length} records with the “${selectedTemplate.name}” format`;
             addLog(successMsg, 'success');
             showNotification(successMsg, 'success');
             addLog('Processing completed successfully', 'success');
@@ -325,9 +760,10 @@ COUNTRY: ${row['Country short code'] || ''}`
             await navigator.clipboard.writeText(content);
             setCopiedBoxes(prev => ({ ...prev, [boxId]: true }));
             setLastCopiedBoxId(boxId);
+            syncCopyStatus(boxId, true);
             addLog('Box content copied to clipboard!', 'success');
             showNotification('Content copied to clipboard!', 'success', 2000);
-        } catch (error) {
+        } catch {
             const errorMsg = 'Failed to copy to clipboard';
             addLog(errorMsg, 'error');
             showNotification(errorMsg, 'error');
@@ -344,6 +780,7 @@ COUNTRY: ${row['Country short code'] || ''}`
         if (lastCopiedBoxId === boxId) {
             setLastCopiedBoxId(null);
         }
+        syncCopyStatus(boxId, false);
 
         addLog('Copied status removed!', 'success');
         showNotification('Copied status removed!', 'success', 2000);
@@ -364,6 +801,10 @@ COUNTRY: ${row['Country short code'] || ''}`
     const resetAllCopied = () => {
         setCopiedBoxes({});
         setLastCopiedBoxId(null);
+        if (canSyncToCloud) {
+            const projectId = currentProject._id;
+            syncToCloud(() => projectsApi.update(projectId, { copiedBoxes: {} }));
+        }
         addLog('All copied status has been reset!', 'success');
         showNotification('All copied status has been reset!', 'success');
     };
@@ -662,415 +1103,901 @@ COUNTRY: ${row['Country short code'] || ''}`
     const totalCount = processedData?.length || 0;
     const progressPercent = totalCount > 0 ? (copiedCount / totalCount) * 100 : 0;
     const filteredData = getFilteredData();
+    const isComplete = totalCount > 0 && copiedCount === totalCount;
+    const selectedFileName = inputData ? fileName : null;
+
+    // Keyboard workflow: Enter copies the selected box and moves to the next uncopied one
+    const { openHelp, menuOpen, helpOpen } = useCommands();
+    const keyboard = useBoxKeyboard({
+        items: filteredData,
+        isCopied: (id) => Boolean(copiedBoxes[id]),
+        onCopy: (item) => copyToClipboard(item.id, item.formattedText),
+        onUncopy: (item) => undoCopy(item.id),
+        onFilter: setCurrentFilter,
+        searchRef: searchInputRef,
+        onAllCopied: () => showNotification('Every box is copied', 'success', 2500),
+        onEdit: (item) => setEditingId(item.id),
+        enabled: Boolean(processedData) && !menuOpen && !helpOpen,
+    });
+
+    usePageCommands(
+        processedData
+            ? [
+                  { id: 'copy-next', label: 'Copy next box', icon: Copy, shortcut: ['Enter'], run: keyboard.copyActiveAndAdvance },
+                  { id: 'next-uncopied', label: 'Jump to next uncopied box', icon: ArrowDownToLine, shortcut: ['N'], run: keyboard.jumpToNextUncopied },
+                  { id: 'search-boxes', label: 'Search boxes', icon: Search, shortcut: ['/'], run: () => searchInputRef.current?.focus() },
+                  { id: 'filter-all', label: 'Show all boxes', shortcut: ['1'], keywords: 'filter', run: () => setCurrentFilter('all') },
+                  { id: 'filter-copied', label: 'Show copied boxes', shortcut: ['2'], keywords: 'filter', run: () => setCurrentFilter('copied') },
+                  { id: 'filter-not', label: 'Show boxes not copied yet', shortcut: ['3'], keywords: 'filter remaining', run: () => setCurrentFilter('not-copied') },
+                  { id: 'export-doc', label: 'Export boxes as .doc', icon: Download, keywords: 'download word', run: exportToDOC },
+                  { id: 'undo-last', label: 'Undo last copy', icon: Undo2, run: undoLastCopy },
+                  { id: 'new-draft', label: 'Start a new draft', icon: FilePlus, keywords: 'clear discard reset', run: startNewDraft },
+              ]
+            : [
+                  { id: 'upload-file', label: 'Upload a CSV or Excel file', icon: Upload, keywords: 'choose file', run: () => fileInputRef.current?.click() },
+              ]
+    );
+
+    // Which step the user is on: 1 upload, 2 process, 3 copy & save
+    const stage = processedData ? 3 : inputData ? 2 : 1;
+
+    const recentProjects = (title, subtitle) =>
+        savedProjects.length > 0 && (
+            <section className="card mb-6 overflow-hidden" aria-label={title}>
+                <div className="flex items-center justify-between gap-3 px-5 py-3">
+                    <div>
+                        <h2 className="text-sm font-medium tracking-normal text-fg">{title}</h2>
+                        <p className="text-[12px] text-fg-muted">{subtitle}</p>
+                    </div>
+                    {isLoading && <span className="spinner" role="status" aria-label="Loading projects" />}
+                </div>
+                <ul className="max-h-72 divide-y divide-border overflow-y-auto border-t border-border">
+                                {savedProjects
+                                    .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))
+                                    .slice(0, 6)
+                                    .map((project) => {
+                                        const isActive = currentProject?._id === project._id;
+                                        const projectTotal = project.totalBoxes || 0;
+                                        const projectCopied = project.copiedCount || 0;
+                                        const projectPercent = projectTotal > 0 ? (projectCopied / projectTotal) * 100 : 0;
+
+                                        return (
+                                            <li
+                                                key={project._id}
+                                                className={`flex items-center gap-4 px-5 py-3 transition-colors hover:bg-bg-subtle ${isActive ? 'bg-bg-subtle' : ''}`}
+                                            >
+                                                <div className="min-w-0 flex-1">
+                                                    <p className="flex items-center gap-2 text-sm font-medium text-fg">
+                                                        <span className="truncate">{project.name}</span>
+                                                        <span className="tabular font-mono text-xs font-normal text-fg-subtle">{project.year}</span>
+                                                        {isActive && <span className="badge badge-outline">Current</span>}
+                                                    </p>
+                                                    <p className="text-xs text-fg-subtle">
+                                                        Updated {new Date(project.updatedAt).toLocaleDateString()}
+                                                    </p>
+                                                </div>
+
+                                                {projectTotal > 0 && (
+                                                    <div className="hidden w-36 sm:block">
+                                                        <p className="tabular mb-1 text-right font-mono text-[11px] text-fg-muted">
+                                                            {projectCopied} / {projectTotal}
+                                                        </p>
+                                                        <div className={`progress ${projectCopied >= projectTotal ? 'progress-success' : ''}`}>
+                                                            <span style={{ width: `${Math.min(projectPercent, 100)}%` }} />
+                                                        </div>
+                                                    </div>
+                                                )}
+
+                                                <button
+                                                    type="button"
+                                                    className="btn btn-ghost btn-sm"
+                                                    aria-label={`Load project ${project.name} (${project.year})`}
+                                                    onClick={async () => {
+                                                        // The list endpoint omits processedData/copiedBoxes, so fetch the full project
+                                                        try {
+                                                            const full = await projectsApi.getById(project._id);
+                                                            setCurrentProject(full);
+                                                            setCloudDirty(false);
+                                                            setSyncState('saved');
+                                                            setRestoredAt(null);
+                                                            // The loaded project replaces any uploaded file
+                                                            setInputData(null);
+                                                            setProcessedDateOrder(null);
+                                                            setMatchedColumns([]);
+                                                            setColumnMatch(null);
+                                                            lastUpload.current = null;
+                                                            setEditingId(null);
+                                                            setFileName(null);
+                                                            setProjectName(full.name);
+                                                            setProjectYear(full.year.toString());
+                                                            setProcessedTemplate({
+                                                                id: full.fcrTemplateId || null,
+                                                                name: full.fcrTemplateName || STANDARD_TEMPLATE_NAME,
+                                                            });
+                                                            // Re-processing this project uses its template again, if it still exists
+                                                            setTemplateId(
+                                                                findFcrTemplate(fcrTemplates, full.fcrTemplateId) ? full.fcrTemplateId || null : null
+                                                            );
+                                                            if (full.processedData) {
+                                                                setProcessedData(full.processedData);
+                                                                setCopiedBoxes(full.copiedBoxes || {});
+                                                                addLog(`Loaded project: ${full.name} (${full.year}) with ${full.processedData.length} boxes`, 'success');
+                                                                showNotification(`Loaded project: ${full.name} (${full.year})`, 'success');
+                                                            }
+                                                        } catch (err) {
+                                                            showNotification(`Failed to load project: ${err.message}`, 'error');
+                                                        }
+                                                    }}
+                                                >
+                                                    Load
+                                                    <ChevronRight />
+                                                </button>
+                                            </li>
+                                        );
+                                    })}
+                            </ul>
+            </section>
+        );
+
+    const saveRow = (
+        <div className="border-b border-border bg-bg-subtle px-5 py-4">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-[minmax(0,1fr)_9rem_auto] md:items-end">
+                <div>
+                    <label htmlFor="fcr-project-name" className="field-label">Project name</label>
+                    <input
+                        id="fcr-project-name"
+                        type="text"
+                        value={projectName}
+                        onChange={(e) => setProjectName(e.target.value)}
+                        placeholder="For example: March shipments"
+                        className="input"
+                    />
+                </div>
+                <div>
+                    <label htmlFor="fcr-project-year" className="field-label">Year</label>
+                    <div className="relative">
+                        <Calendar className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-subtle" aria-hidden="true" />
+                        <input
+                            id="fcr-project-year"
+                            type="number"
+                            value={projectYear}
+                            onChange={(e) => setProjectYear(e.target.value)}
+                            min="2000"
+                            max="2099"
+                            className="input input-with-icon tabular font-mono"
+                        />
+                    </div>
+                </div>
+                <button
+                    type="button"
+                    onClick={updateProject}
+                    disabled={isSaving}
+                    className={`btn w-full md:w-auto ${currentProject && !cloudDirty ? 'btn-secondary' : 'btn-primary'}`}
+                >
+                    {isSaving ? (
+                        <>
+                            <Loader className="animate-spin" />
+                            Saving...
+                        </>
+                    ) : currentProject ? (
+                        <>
+                            <Save />
+                            Update project
+                        </>
+                    ) : (
+                        <>
+                            <Database />
+                            Save project
+                        </>
+                    )}
+                </button>
+            </div>
+            <p className="mt-2 flex items-center gap-1.5 text-[12px] text-fg-muted">
+                {currentProject ? (
+                    <>
+                        <CheckCircle className="h-3.5 w-3.5 shrink-0 text-success" aria-hidden="true" />
+                        Saved as <span className="font-medium text-fg">{currentProject.name} ({currentProject.year})</span>
+                        {cloudDirty ? ' · press Update project to save the new boxes' : ' · copy progress syncs on its own'}
+                    </>
+                ) : (
+                    <>
+                        <Info className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        Not saved yet: your work is kept on this device only until you save it as a project.
+                    </>
+                )}
+            </p>
+        </div>
+    );
 
     return (
-        <div className="min-h-screen bg-gradient-to-br from-blue-50 to-indigo-100">
-            {/* Notification System */}
+        <div className="pb-20">
+            {/* Notification (toast) */}
             {notification && (
-                <div className={`fixed top-4 left-1/2 transform -translate-x-1/2 z-50 px-6 py-4 rounded-lg shadow-lg border-l-4 ${notification.type === 'success' ? 'bg-green-50 border-green-500 text-green-800' :
-                    notification.type === 'error' ? 'bg-red-50 border-red-500 text-red-800' :
-                        'bg-blue-50 border-blue-500 text-blue-800'
-                    } flex items-center space-x-2 min-w-80 max-w-md`}>
-                    {notification.type === 'success' && <CheckCircle className="w-5 h-5 text-green-500" />}
-                    {notification.type === 'error' && <AlertCircle className="w-5 h-5 text-red-500" />}
-                    {notification.type === 'info' && <FileText className="w-5 h-5 text-blue-500" />}
-                    <span className="font-medium">{notification.message}</span>
+                <div
+                    role={notification.type === 'error' ? 'alert' : 'status'}
+                    className="toast animate-in fixed bottom-6 right-4 z-50 w-[min(24rem,calc(100vw-2rem))] items-start"
+                >
+                    {notification.type === 'success' && <CheckCircle className="mt-0.5 h-4 w-4 shrink-0 text-success" aria-hidden="true" />}
+                    {notification.type === 'error' && <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-danger" aria-hidden="true" />}
+                    {notification.type === 'info' && <Info className="mt-0.5 h-4 w-4 shrink-0 text-fg-muted" aria-hidden="true" />}
+                    <span className="flex-1 text-[13px] leading-5">{notification.message}</span>
                     <button
+                        type="button"
                         onClick={() => setNotification(null)}
-                        className="ml-2 text-gray-400 hover:text-gray-600"
+                        className="btn btn-ghost btn-icon btn-sm -my-1.5 -mr-2"
+                        aria-label="Dismiss notification"
+                        title="Dismiss"
                     >
-                        <X className="w-4 h-4" />
+                        <X />
                     </button>
                 </div>
             )}
 
-            {/* Fixed toolbar */}
-            <div className="fixed top-4 right-4 z-40 bg-white rounded-lg shadow-lg p-3 flex gap-2">
-                <button
-                    onClick={updateProject}
-                    disabled={isSaving}
-                    className="p-2 bg-green-600 text-white rounded hover:bg-green-700 transition-colors disabled:opacity-50"
-                    title="Save to MongoDB"
-                >
-                    {isSaving ? <Loader className="w-4 h-4 animate-spin" /> : <Database className="w-4 h-4" />}
-                </button>
-                <button
-                    onClick={undoLastCopy}
-                    className="p-2 bg-yellow-600 text-white rounded hover:bg-yellow-700 transition-colors"
-                    title="Undo Last Copy"
-                >
-                    <RotateCcw className="w-4 h-4" />
-                </button>
-                <button
-                    onClick={resetAllCopied}
-                    className="p-2 bg-red-600 text-white rounded hover:bg-red-700 transition-colors"
-                    title="Reset All"
-                >
-                    <X className="w-4 h-4" />
-                </button>
-                <button
-                    onClick={exportToDOC}
-                    disabled={!processedData}
-                    className="p-2 bg-purple-600 text-white rounded hover:bg-purple-700 transition-colors disabled:opacity-50"
-                    title="Export to DOC"
-                >
-                    <Download className="w-4 h-4" />
-                </button>
-            </div>
-
             {/* Progress indicator */}
             {totalCount > 0 && (
-                <div className="fixed bottom-4 left-4 z-40 bg-gray-800 text-white px-4 py-2 rounded-lg shadow-lg">
+                <div className="tabular fixed bottom-4 left-4 z-40 flex items-center gap-2 rounded-full border border-border bg-surface px-3 py-1.5 font-mono text-xs text-fg shadow-lg">
+                    <span className={`status-dot ${isComplete ? 'bg-success' : 'bg-fg'}`} aria-hidden="true" />
                     Progress: {copiedCount} / {totalCount} ({progressPercent.toFixed(1)}%)
                 </div>
             )}
 
+            {/* Shortcut hint (copy feedback comes from the notification toast) */}
+            {filteredData.length > 0 && !notification && <KeyboardHint toast={null} />}
+
             {/* Progress bar */}
-            <div className="fixed bottom-0 left-0 w-full h-1 bg-gray-200 z-30">
+            <div className="fixed bottom-0 left-0 z-30 h-0.5 w-full bg-muted" aria-hidden="true">
                 <div
-                    className="h-full bg-green-500 transition-all duration-300"
+                    className={`h-full transition-all duration-300 ${isComplete ? 'bg-success' : 'bg-fg'}`}
                     style={{ width: `${progressPercent}%` }}
                 />
             </div>
 
-            <div className="container mx-auto px-6 py-8">
-                {/* Header */}
-                <div className="text-center mb-8">
-                    <div className="flex items-center justify-center mb-4">
-                        <FileText className="w-12 h-12 text-indigo-600 mr-3" />
-                        <h1 className="text-4xl font-bold text-gray-800">FCR Draft Generator</h1>
-                    </div>
-                    <p className="text-lg text-gray-600">Interactive FCR document generator with MongoDB storage</p>
-                    <p className="text-sm text-gray-500 mt-2">by Mahabubul Alam Arif | GitHub: arif547</p>
-                </div>
-
-                {/* Project Management Section */}
-                <div className="bg-white rounded-2xl shadow-xl p-6 mb-8">
-                    <div className="flex items-center mb-4">
-                        <Database className="w-6 h-6 text-blue-600 mr-2" />
-                        <h3 className="text-xl font-semibold text-gray-800">Project Management</h3>
+            <div className="container-page py-10">
+                {/* Page header */}
+                <header className="animate-in mb-10 flex flex-col gap-6 border-b border-border pb-8 md:flex-row md:items-end md:justify-between">
+                    <div>
+                        <p className="label-mono mb-3">FCR Draft</p>
+                        <h1 className="heading-lg mb-2">FCR Draft Generator</h1>
+                        <p className="copy max-w-xl">
+                            Upload a shipment CSV, process it into formatted FCR entries and copy them one by one.
+                            Progress is saved with your project.
+                        </p>
+                        <p className="mt-2 text-xs text-fg-subtle">by Mahabubul Alam Arif | GitHub: arif547</p>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-                        {/* Project Name Input */}
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 mb-2">Project Name</label>
-                            <input
-                                type="text"
-                                value={projectName}
-                                onChange={(e) => setProjectName(e.target.value)}
-                                placeholder="Enter project name..."
-                                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-blue-500"
+                    <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Project actions">
+                        <span className="mr-2">
+                            <SaveStatus
+                                hasData={Boolean(processedData)}
+                                linked={Boolean(currentProject?._id)}
+                                cloudDirty={cloudDirty}
+                                syncState={syncState}
+                                onRetry={updateProject}
                             />
-                        </div>
-
-                        {/* Project Year Input */}
-                        <div>
-                            <label className="block text-sm font-medium text-gray-700 mb-2">
-                                <Calendar className="w-4 h-4 inline mr-1" />
-                                Project Year
-                            </label>
-                            <input
-                                type="number"
-                                value={projectYear}
-                                onChange={(e) => setProjectYear(e.target.value)}
-                                placeholder="Enter project year..."
-                                min="2000"
-                                max="2099"
-                                className="w-full px-3 py-2 border border-gray-300 rounded-md focus:ring-2 focus:ring-blue-500"
-                            />
-                        </div>
-
-                        {/* Save Button */}
-                        <div className="flex items-end">
-                            <button
-                                onClick={updateProject}
-                                disabled={isSaving || !processedData}
-                                className="w-full bg-blue-600 text-white py-2 px-4 rounded-md hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center"
-                            >
-                                {isSaving ? (
-                                    <>
-                                        <Loader className="w-4 h-4 mr-2 animate-spin" />
-                                        Saving...
-                                    </>
-                                ) : currentProject ? (
-                                    <>
-                                        <Save className="w-4 h-4 mr-2" />
-                                        Update Project
-                                    </>
-                                ) : (
-                                    <>
-                                        <Database className="w-4 h-4 mr-2" />
-                                        Save New Project
-                                    </>
-                                )}
-                            </button>
-                        </div>
-                    </div>
-
-                    {currentProject && (
-                        <div className="mt-4 p-3 bg-green-50 rounded-lg">
-                            <p className="text-sm text-green-800">
-                                <CheckCircle className="w-4 h-4 inline mr-1" />
-                                Currently working on: <strong>{currentProject.name} ({currentProject.year})</strong>
-                                <span className="ml-2 text-green-600">
-                                    (Last updated: {new Date(currentProject.updatedAt).toLocaleString()})
-                                </span>
-                            </p>
-                        </div>
-                    )}
-
-                    {/* Saved Projects List */}
-                    {savedProjects.length > 0 && (
-                        <div className="mt-6">
-                            <h4 className="text-lg font-medium text-gray-700 mb-3">Recent Projects</h4>
-                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 max-h-40 overflow-y-auto">
-                                {savedProjects
-                                    .sort((a, b) => new Date(b.updatedAt) - new Date(a.updatedAt))
-                                    .slice(0, 6)
-                                    .map((project) => (
-                                        <div
-                                            key={project._id}
-                                            className={`p-3 border rounded-lg cursor-pointer hover:bg-gray-50 transition-colors ${currentProject?._id === project._id ? 'border-blue-500 bg-blue-50' : 'border-gray-200'
-                                                }`}
-                                            onClick={() => {
-                                                setCurrentProject(project);
-                                                setProjectName(project.name);
-                                                setProjectYear(project.year.toString());
-                                                if (project.processedData) {
-                                                    setProcessedData(project.processedData);
-                                                    setCopiedBoxes(project.copiedBoxes || {});
-                                                    showNotification(`Loaded project: ${project.name} (${project.year})`, 'success');
-                                                }
-                                            }}
-                                        >
-                                            <p className="font-medium text-sm text-gray-800">{project.name}</p>
-                                            <p className="text-xs text-gray-500">Year: {project.year}</p>
-                                            <p className="text-xs text-gray-400">
-                                                {new Date(project.updatedAt).toLocaleDateString()}
-                                            </p>
-                                        </div>
-                                    ))}
-                            </div>
-                        </div>
-                    )}
-                </div>
-
-                {/* File upload section */}
-                <div className="bg-white rounded-2xl shadow-xl p-8 mb-8">
-                    <div className="bg-gradient-to-r from-blue-50 to-blue-100 rounded-xl p-6 border-2 border-dashed border-blue-300 hover:border-blue-400 transition-colors">
-                        <div className="text-center">
-                            <Upload className="w-12 h-12 text-blue-600 mx-auto mb-4" />
-                            <h3 className="text-xl font-semibold text-gray-800 mb-2">Upload FCR Data File</h3>
-                            <p className="text-gray-600 mb-4">Upload CSV file with FCR data</p>
-                            <input
-                                type="file"
-                                accept=".csv"
-                                onChange={handleFileUpload}
-                                className="block w-full text-sm text-gray-500 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100"
-                            />
-                            {inputData && (
-                                <div className="mt-3 flex items-center justify-center text-green-600">
-                                    <CheckCircle className="w-5 h-5 mr-2" />
-                                    <span className="text-sm font-medium">{inputData.length} records loaded</span>
-                                </div>
-                            )}
-                        </div>
-                    </div>
-
-                    {/* Process button */}
-                    <div className="text-center mt-8">
+                        </span>
                         <button
+                            type="button"
+                            onClick={startNewDraft}
+                            disabled={!processedData && !inputData && !projectName}
+                            className="btn btn-ghost btn-icon btn-sm"
+                            aria-label="Start a new draft"
+                            title="New draft"
+                        >
+                            <FilePlus />
+                        </button>
+                        {/* Copy tools only make sense once there are boxes */}
+                        {processedData && (
+                            <>
+                            <button
+                                type="button"
+                                onClick={undoLastCopy}
+                                className="btn btn-ghost btn-icon btn-sm"
+                                aria-label="Undo last copy"
+                                title="Undo Last Copy"
+                            >
+                                <RotateCcw />
+                            </button>
+                            <button
+                                type="button"
+                                onClick={resetAllCopied}
+                                className="btn btn-ghost btn-icon btn-sm"
+                                aria-label="Reset all copied status"
+                                title="Reset All"
+                            >
+                                <Eraser />
+                            </button>
+                            <span className="mx-1 h-5 w-px bg-border" aria-hidden="true" />
+                            <button
+                                type="button"
+                                onClick={exportToDOC}
+                                disabled={!processedData}
+                                className="btn btn-secondary btn-sm"
+                                title="Export to DOC"
+                            >
+                                <Download />
+                                Export .doc
+                            </button>
+                            <button
+                                type="button"
+                                onClick={updateProject}
+                                disabled={isSaving}
+                                className="btn btn-secondary btn-sm"
+                                title="Save to MongoDB"
+                            >
+                                {isSaving ? <Loader className="animate-spin" /> : <Database />}
+                                Save
+                            </button>
+                            </>
+                        )}
+                    </div>
+                </header>
+
+                {/* Restored draft / local storage notices */}
+                {restoredAt && (processedData || inputData) && (
+                    <div className="note animate-in mb-6 items-center" role="status">
+                        <History aria-hidden="true" />
+                        <span className="flex-1">
+                            Restored your draft from {timeLabel(restoredAt)}
+                            {currentProject?.name ? <> · linked to <span className="font-medium">{currentProject.name}</span></> : ' · not saved as a project yet'}.
+                        </span>
+                        <button type="button" onClick={() => setRestoredAt(null)} className="btn btn-ghost btn-sm">
+                            Keep
+                        </button>
+                        <button type="button" onClick={discardDraft} className="btn btn-secondary btn-sm">
+                            Discard draft
+                        </button>
+                    </div>
+                )}
+                {localSaveIssue && (
+                    <div className="note note-warning mb-6" role="alert">
+                        <AlertCircle aria-hidden="true" />
+                        <span>{localSaveIssue}</span>
+                    </div>
+                )}
+
+                {/* Where you are: 1 upload → 2 process → 3 copy & save */}
+                <FlowSteps
+                    stage={stage}
+                    steps={[
+                        {
+                            title: 'Upload sheet',
+                            hint: inputData
+                                ? `${inputData.length} rows · ${fileName || 'file'}`
+                                : processedData
+                                    ? 'From the saved project'
+                                    : 'CSV or Excel file',
+                            anchor: 'step-upload',
+                        },
+                        {
+                            title: 'Process',
+                            hint: processedData
+                                ? `${processedData.length} boxes made`
+                                : inputData
+                                    ? 'Ready: press Process data'
+                                    : 'After the upload',
+                            anchor: 'step-process',
+                        },
+                        {
+                            title: 'Copy & save',
+                            hint: processedData
+                                ? `${copiedCount} of ${totalCount} copied${currentProject ? '' : ' · not saved yet'}`
+                                : 'Copy each box, save the project',
+                            anchor: 'step-review',
+                        },
+                    ]}
+                />
+
+                {/* Starting fresh: offer the saved projects first */}
+                {stage === 1 && recentProjects('Continue a saved project', 'Or upload a new sheet below.')}
+
+                {/* Step 1 — Upload */}
+                <section id="step-upload" className={`card mb-6 scroll-mt-24 ${stage === 1 ? CURRENT_CARD : ''}`} aria-labelledby="fcr-step-upload">
+                    <StepHeader
+                        id="fcr-step-upload"
+                        step="1"
+                        state={stage === 1 ? 'current' : 'done'}
+                        title="Upload your sheet"
+                        description="Your shipment sheet as CSV or Excel. Not sure about the format? Download a sample."
+                    />
+
+                    <div className="p-5">
+                        {columnMatch && (
+                            <ColumnMatcher
+                                key={columnMatch.fileName + columnMatch.headers.join('|')}
+                                fileName={columnMatch.fileName}
+                                headers={columnMatch.headers}
+                                rows={columnMatch.rows}
+                                initialMapping={columnMatch.mapping}
+                                how={columnMatch.how}
+                                onConfirm={confirmColumnMatch}
+                                onCancel={cancelColumnMatch}
+                            />
+                        )}
+                        <div className={columnMatch ? 'hidden' : undefined}>
+                        <label
+                            htmlFor="fcr-file-input"
+                            className={`relative flex cursor-pointer flex-col items-center justify-center rounded-lg border border-dashed px-6 py-10 text-center transition-colors has-[input:focus-visible]:shadow-[var(--ring)] ${
+                                inputData
+                                    ? 'border-border-strong bg-bg-subtle hover:border-fg has-[input:focus-visible]:border-fg'
+                                    : 'border-accent/50 bg-accent-soft hover:border-accent has-[input:focus-visible]:border-accent'
+                            }`}
+                        >
+                            {/* Transparent native input covers the zone so click and drag-and-drop both work */}
+                            <input
+                                id="fcr-file-input"
+                                ref={fileInputRef}
+                                type="file"
+                                accept=".csv,.xlsx,.xls"
+                                onChange={handleFileUpload}
+                                className="absolute inset-0 h-full w-full cursor-pointer opacity-0 file:cursor-pointer"
+                            />
+                            <span
+                                className={`mb-4 flex h-10 w-10 items-center justify-center rounded-full shadow-sm ${
+                                    inputData ? 'border border-border bg-surface text-fg' : 'bg-accent text-white dark:text-black'
+                                }`}
+                                aria-hidden="true"
+                            >
+                                {inputData ? <FileSpreadsheet className="h-4 w-4" /> : <Upload className="h-4 w-4" />}
+                            </span>
+                            <span className="max-w-full truncate text-sm font-medium text-fg">
+                                {selectedFileName || 'Click to upload or drag and drop'}
+                            </span>
+                            <span className="mt-1 text-[13px] text-fg-muted">
+                                {inputData ? 'Choose another file to replace it' : 'CSV or Excel (.csv, .xlsx, .xls)'}
+                            </span>
+                            {inputData && (
+                                <span className="badge badge-green mt-4">
+                                    <Check aria-hidden="true" />
+                                    <span className="tabular">{inputData.length}</span> records loaded
+                                </span>
+                            )}
+                        </label>
+                        </div>
+
+                        {!columnMatch && inputData && matchedColumns.length > 0 && (
+                            <p className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-fg-muted">
+                                <span>Matched columns:</span>
+                                {matchedColumns.map(({ target, source }) => (
+                                    <span key={target} className="font-mono text-[11px]">
+                                        {source === '__empty__' ? <span className="text-fg-subtle">(empty)</span> : source} → {target}
+                                    </span>
+                                ))}
+                                {lastUpload.current && (
+                                    <button type="button" onClick={changeColumnMatch} className="text-fg underline-offset-4 hover:underline">
+                                        Change
+                                    </button>
+                                )}
+                            </p>
+                        )}
+
+                        <div className="mt-4 flex flex-wrap items-center gap-2 text-[13px] text-fg-muted">
+                            <span>Sample file:</span>
+                            {SAMPLE_FILES.map((f) => (
+                                <a key={f.label} href={f.href} download className="btn btn-secondary btn-sm">
+                                    <Download aria-hidden="true" />
+                                    {f.label}
+                                </a>
+                            ))}
+                            <span className="text-fg-subtle">— fill it in with your data and upload it here.</span>
+                        </div>
+
+                        <details className="group mt-4 text-[13px] text-fg-muted">
+                            <summary className="inline-flex cursor-pointer items-center gap-1 select-none hover:text-fg">
+                                <ChevronRight className="h-3.5 w-3.5 transition-transform group-open:rotate-90" aria-hidden="true" />
+                                Required columns
+                            </summary>
+                            <ul className="mt-3 flex flex-wrap gap-1.5">
+                                {REQUIRED_COLUMNS.map((col) => (
+                                    <li key={col} className="badge badge-outline font-mono text-[11px] font-normal">{col}</li>
+                                ))}
+                            </ul>
+                        </details>
+
+                        {dataCheck && !columnMatch && (
+                            <DataCheckPanel
+                                key={`${fileName}-${inputData.length}`}
+                                result={dataCheck}
+                                rowCount={inputData.length}
+                                formatName={selectedTemplate.name}
+                                onRemoveEmptyRows={removeEmptyRows}
+                            />
+                        )}
+                        {inputData && !columnMatch && reusedInvoices.length > 0 && (
+                            <InvoiceReuseNote matches={reusedInvoices} />
+                        )}
+                    </div>
+                </section>
+
+                {/* Step 2 — Process */}
+                <section id="step-process" className={`card mb-6 scroll-mt-24 ${stage === 2 ? CURRENT_CARD : ''}`} aria-labelledby="fcr-step-process">
+                    <StepHeader
+                        id="fcr-step-process"
+                        step="2"
+                        state={stage === 2 ? 'current' : stage > 2 ? 'done' : 'todo'}
+                        title="Process"
+                        description={
+                            inputData
+                                ? 'Check the date order and format, then make the FCR boxes.'
+                                : processedData
+                                    ? 'These boxes come from the saved project. Upload the sheet again to process it anew.'
+                                    : 'Upload a sheet first.'
+                        }
+                    />
+
+                    {inputData && (
+                        <div className="space-y-1 px-5 pt-5">
+                            <DateOrderPicker
+                            value={dateOrder}
+                            onChange={(id) => {
+                                setDateOrder(id);
+                                try {
+                                    localStorage.setItem(DATE_ORDER_KEY, id);
+                                } catch {
+                                    /* ignore */
+                                }
+                            }}
+                            dates={dataCheck?.dates}
+                            needsReprocess={Boolean(processedData && inputData && processedDateOrder && processedDateOrder !== dateOrder)}
+                        />
+                            {inputData && !columnMatch && (
+                            <PorcelainNote
+                                rows={inputData}
+                                format={selectedTemplate}
+                                recycled={recycledPOs}
+                                settingsLink={`/settings?tab=format${selectedTemplate.id ? `&template=${selectedTemplate.id}` : ''}`}
+                            />
+                        )}
+                        </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-3 p-5">
+                        <div className="flex items-center gap-2 text-[13px] text-fg-muted">
+                            {fcrTemplates.length > 1 ? (
+                                <>
+                                    <label htmlFor="fcr-template-picker">Format</label>
+                                    <select
+                                        id="fcr-template-picker"
+                                        value={selectedTemplate.id ?? ''}
+                                        onChange={(e) => setTemplateId(e.target.value || null)}
+                                        className="input h-8 w-auto max-w-[12rem] py-0 text-[13px]"
+                                    >
+                                        {fcrTemplates.map((t) => (
+                                            <option key={t.id ?? 'standard'} value={t.id ?? ''}>{t.name}</option>
+                                        ))}
+                                    </select>
+                                </>
+                            ) : (
+                                <span>{STANDARD_TEMPLATE_NAME} format</span>
+                            )}
+                            <Link
+                                to={`/settings?tab=format${selectedTemplate.id ? `&template=${selectedTemplate.id}` : ''}`}
+                                className="text-fg underline-offset-4 hover:underline"
+                            >
+                                {fcrTemplates.length > 1 ? 'Edit' : 'Edit or add templates'}
+                            </Link>
+                        </div>
+                        <button
+                            type="button"
                             onClick={processData}
                             disabled={!inputData || isProcessing}
-                            className="bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-700 hover:to-purple-700 disabled:from-gray-400 disabled:to-gray-500 text-white font-bold py-4 px-8 rounded-xl text-lg shadow-lg transform hover:scale-105 disabled:hover:scale-100 transition-all duration-200 disabled:cursor-not-allowed flex items-center mx-auto"
+                            className="btn btn-primary btn-lg w-full sm:w-auto"
                         >
                             {isProcessing ? (
                                 <>
-                                    <Loader className="w-6 h-6 mr-3 animate-spin" />
+                                    <Loader className="animate-spin" />
                                     Processing...
                                 </>
                             ) : (
                                 <>
-                                    <Eye className="w-6 h-6 mr-3" />
-                                    Process Data
+                                    <Eye />
+                                    {inputData ? `Process ${inputData.length} rows` : 'Process data'}
                                 </>
                             )}
                         </button>
                     </div>
-                </div>
+                </section>
 
-                {/* Search and filter controls */}
-                {processedData && (
-                    <div className="bg-white rounded-xl shadow-lg p-6 mb-8">
-                        <div className="flex flex-col md:flex-row gap-4 items-center justify-between">
-                            <div className="flex items-center gap-2">
-                                <Search className="w-5 h-5 text-gray-400" />
+                {/* The picked format differs from the one that made these boxes */}
+                {processedData && processedTemplate && (processedTemplate.id || null) !== (selectedTemplate.id || null) && (
+                    <div className="note note-warning mb-6" role="status">
+                        <Info aria-hidden="true" />
+                        <span>
+                            These boxes use the “{processedTemplate.name}” format.{' '}
+                            {inputData ? (
+                                <>Click <strong className="font-medium">Process data</strong> to switch to “{selectedTemplate.name}”. Copy progress is kept.</>
+                            ) : (
+                                <>To switch to “{selectedTemplate.name}”, upload the file again and process it.</>
+                            )}
+                        </span>
+                    </div>
+                )}
+
+                {/* Step 3 — Review & copy */}
+                {processedData ? (
+                    <section id="step-review" className={`card mb-6 scroll-mt-24 ${CURRENT_CARD}`} aria-labelledby="fcr-step-review">
+                        <StepHeader
+                            id="fcr-step-review"
+                            step="3"
+                            state="current"
+                            title="Copy & save"
+                            description={
+                                <>
+                                    Click a box or its Copy button to copy the entry to your clipboard.
+                                    {processedTemplate && (
+                                        <span className="ml-2 inline-flex items-center gap-1 align-middle text-[12px] text-fg-subtle">
+                                            <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                                            {processedTemplate.name} format
+                                        </span>
+                                    )}
+                                </>
+                            }
+                            aside={
+                                <div className="w-full sm:w-60">
+                                    <div className="mb-1.5 flex items-center justify-between text-xs text-fg-muted">
+                                        <span>Progress</span>
+                                        <span className="tabular font-mono">{copiedCount} / {totalCount}</span>
+                                    </div>
+                                    <div
+                                        className={`progress ${isComplete ? 'progress-success' : ''}`}
+                                        role="progressbar"
+                                        aria-label="Copy progress"
+                                        aria-valuemin={0}
+                                        aria-valuemax={totalCount}
+                                        aria-valuenow={copiedCount}
+                                    >
+                                        <span style={{ width: `${progressPercent}%` }} />
+                                    </div>
+                                </div>
+                            }
+                        />
+
+                        {saveRow}
+
+                        {/* Search and filter controls */}
+                        <div className="flex flex-col gap-3 border-b border-border px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
+                            <div className="relative w-full lg:max-w-sm">
+                                <label htmlFor="fcr-search" className="sr-only">Search by invoice number or description</label>
+                                <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-fg-subtle" aria-hidden="true" />
                                 <input
+                                    id="fcr-search"
                                     ref={searchInputRef}
                                     type="text"
-                                    placeholder="Search by Invoice Number or Description..."
+                                    placeholder="Search by invoice number or description..."
                                     value={searchTerm}
                                     onChange={(e) => setSearchTerm(e.target.value)}
-                                    className="px-4 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                                    className="input input-with-icon pr-10"
                                 />
                                 {searchTerm && (
                                     <button
+                                        type="button"
                                         onClick={() => setSearchTerm('')}
-                                        className="p-2 text-gray-400 hover:text-gray-600"
+                                        className="btn btn-ghost btn-icon btn-sm absolute right-1 top-1/2 -translate-y-1/2"
+                                        aria-label="Clear search"
+                                        title="Clear search"
                                     >
-                                        <X className="w-4 h-4" />
+                                        <X />
                                     </button>
                                 )}
                             </div>
 
-                            <div className="flex gap-2">
-                                {['all', 'copied', 'not-copied'].map((filter) => (
-                                    <button
-                                        key={filter}
-                                        onClick={() => setCurrentFilter(filter)}
-                                        className={`px-4 py-2 rounded-full text-sm font-medium transition-all ${currentFilter === filter
-                                            ? 'bg-blue-600 text-white shadow-md'
-                                            : 'bg-gray-200 text-gray-700 hover:bg-gray-300'
-                                            }`}
-                                    >
-                                        {filter === 'all' ? 'All' : filter === 'copied' ? 'Copied' : 'Not Copied'}
-                                    </button>
-                                ))}
+                            <div className="flex flex-wrap items-center gap-3">
+                                <button
+                                    type="button"
+                                    onClick={openHelp}
+                                    className="btn btn-ghost btn-sm hidden md:inline-flex"
+                                    title="Keyboard shortcuts"
+                                >
+                                    <Keyboard />
+                                    Shortcuts
+                                    <kbd className="kbd">?</kbd>
+                                </button>
+                                <div className="segmented" role="group" aria-label="Filter by copy status">
+                                    {['all', 'copied', 'not-copied'].map((filter) => (
+                                        <button
+                                            type="button"
+                                            key={filter}
+                                            onClick={() => setCurrentFilter(filter)}
+                                            aria-pressed={currentFilter === filter}
+                                        >
+                                            {filter === 'all' ? 'All' : filter === 'copied' ? 'Copied' : 'Not copied'}
+                                        </button>
+                                    ))}
+                                </div>
+
+                                {filteredData.length > 0 && (
+                                    <span className="tabular font-mono text-xs text-fg-muted">
+                                        Showing {filteredData.length} of {processedData.length} boxes
+                                    </span>
+                                )}
                             </div>
                         </div>
 
-                        {filteredData.length > 0 && (
-                            <div className="mt-4 text-sm text-gray-600">
-                                Showing {filteredData.length} of {processedData.length} boxes
+                        {/* FCR Boxes Grid */}
+                        {filteredData.length > 0 ? (
+                            <div className="grid grid-cols-1 gap-4 p-5 md:grid-cols-2 lg:grid-cols-3">
+                                {filteredData.map((item) => {
+                                    const isCopied = Boolean(copiedBoxes[item.id]);
+                                    const isEditing = editingId === item.id;
+
+                                    return (
+                                        <article
+                                            key={item.id}
+                                            {...keyboard.getBoxProps(item)}
+                                            className={`card flex flex-col overflow-hidden ${isEditing ? 'ring-2 ring-fg/20' : 'card-hover cursor-pointer'} ${ACTIVE_BOX_CLASSES} ${isCopied && !isEditing ? 'bg-bg-subtle' : ''}`}
+                                            onClick={() => {
+                                                if (isEditing) return;
+                                                keyboard.setActiveId(item.id);
+                                                copyToClipboard(item.id, item.formattedText);
+                                            }}
+                                        >
+                                            {/* Header */}
+                                            <div className="flex items-center gap-3 border-b border-border px-4 py-3">
+                                                <span className="tabular font-mono text-xs text-fg-subtle">
+                                                    #{String(item.index).padStart(2, '0')}
+                                                </span>
+                                                <h3 className="min-w-0 flex-1 truncate text-sm font-medium tracking-[-0.01em]">
+                                                    Invoice No. {item.invoiceNo}
+                                                </h3>
+                                                {item.edited && (
+                                                    <span className="badge badge-blue" title="Text changed by hand">
+                                                        <Pencil aria-hidden="true" />
+                                                        Edited
+                                                    </span>
+                                                )}
+                                                {isCopied && (
+                                                    <span className="badge badge-green">
+                                                        <Check aria-hidden="true" />
+                                                        Copied
+                                                    </span>
+                                                )}
+                                            </div>
+
+                                            {/* Content */}
+                                            {isEditing ? (
+                                                <BoxTextEditor
+                                                    item={item}
+                                                    onSave={(text) => saveBoxEdit(item, text)}
+                                                    onRestore={() => saveBoxEdit(item, null)}
+                                                    onCancel={() => setEditingId(null)}
+                                                />
+                                            ) : (
+                                                <pre className={`flex-1 whitespace-pre-wrap break-words px-4 py-4 font-mono text-[12.5px] leading-6 ${isCopied ? 'text-fg-muted' : 'text-fg'}`}>
+                                                    {item.formattedText}
+                                                </pre>
+                                            )}
+
+                                            {/* Actions */}
+                                            {!isEditing && (
+                                            <div className="flex items-center justify-end gap-1.5 border-t border-border px-4 py-2.5">
+                                                <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        keyboard.setActiveId(item.id);
+                                                        setEditingId(item.id);
+                                                    }}
+                                                    className="btn btn-ghost btn-sm mr-auto"
+                                                    aria-label={`Edit the text of invoice ${item.invoiceNo}`}
+                                                    title="Edit text (E)"
+                                                >
+                                                    <Pencil />
+                                                    Edit
+                                                </button>
+                                                {/* Undo button for copied boxes */}
+                                                {isCopied && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            undoCopy(item.id);
+                                                        }}
+                                                        className="btn btn-ghost btn-sm"
+                                                        aria-label={`Remove copied status from invoice ${item.invoiceNo}`}
+                                                        title="Remove copied status"
+                                                    >
+                                                        <Undo2 />
+                                                        Undo
+                                                    </button>
+                                                )}
+                                                {/* Copy button */}
+                                                <button
+                                                    type="button"
+                                                    onClick={(e) => {
+                                                        e.stopPropagation();
+                                                        copyToClipboard(item.id, item.formattedText);
+                                                    }}
+                                                    className="btn btn-secondary btn-sm"
+                                                    aria-label={`${isCopied ? 'Copy again' : 'Copy'} invoice ${item.invoiceNo}`}
+                                                    title="Copy content"
+                                                >
+                                                    {isCopied ? <Check className="text-success" /> : <Copy />}
+                                                    {isCopied ? 'Copied' : 'Copy'}
+                                                </button>
+                                            </div>
+                                            )}
+                                        </article>
+                                    );
+                                })}
+                            </div>
+                        ) : (
+                            <div className="flex flex-col items-center px-5 py-14 text-center">
+                                <Search className="mb-3 h-5 w-5 text-fg-subtle" aria-hidden="true" />
+                                <p className="text-sm font-medium text-fg">No boxes match</p>
+                                <p className="copy mt-1">Try a different search term or filter.</p>
                             </div>
                         )}
-                    </div>
+                    </section>
+                ) : (
+                    /* Nothing processed yet */
+                    <section id="step-review" className="card mb-6 scroll-mt-24" aria-labelledby="fcr-step-review">
+                        <StepHeader
+                            id="fcr-step-review"
+                            step="3"
+                            state="todo"
+                            title="Copy & save"
+                            description="Your FCR boxes appear here after step 2."
+                        />
+                        <ul className="grid gap-3 p-5 text-[13px] text-fg-muted md:grid-cols-3">
+                            <li className="flex gap-2.5">
+                                <Copy className="mt-0.5 h-4 w-4 shrink-0 text-fg-subtle" aria-hidden="true" />
+                                <span>Click a box, or press <kbd className="kbd">Enter</kbd>, to copy it. Copied boxes get a green badge.</span>
+                            </li>
+                            <li className="flex gap-2.5">
+                                <Save className="mt-0.5 h-4 w-4 shrink-0 text-fg-subtle" aria-hidden="true" />
+                                <span>Name the project and save it to keep your progress on any device.</span>
+                            </li>
+                            <li className="flex gap-2.5">
+                                <Keyboard className="mt-0.5 h-4 w-4 shrink-0 text-fg-subtle" aria-hidden="true" />
+                                <span>Press <kbd className="kbd">?</kbd> any time to see the keyboard shortcuts.</span>
+                            </li>
+                        </ul>
+                    </section>
                 )}
 
-                {/* FCR Boxes Grid */}
-                {filteredData.length > 0 && (
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mb-8">
-                        {filteredData.map((item) => (
-                            <div
-                                key={item.id}
-                                className={`relative bg-white border-2 rounded-xl p-6 shadow-lg hover:shadow-xl transition-all duration-200 cursor-pointer transform hover:-translate-y-1 ${copiedBoxes[item.id]
-                                    ? 'border-amber-400 bg-yellow-50'
-                                    : 'border-gray-300 hover:border-blue-400'
-                                    }`}
-                                onClick={() => copyToClipboard(item.id, item.formattedText)}
-                            >
-                                {/* Box number */}
-                                <div className="absolute -top-3 -left-3 w-8 h-8 bg-gray-800 text-white rounded-full flex items-center justify-center text-sm font-bold">
-                                    {item.index}
-                                </div>
-
-                                {/* Copied indicator */}
-                                {copiedBoxes[item.id] && (
-                                    <div className="absolute -top-2 -right-2 bg-green-500 text-white rounded-full p-2">
-                                        <Check className="w-4 h-4" />
-                                    </div>
-                                )}
-
-                                {/* Undo button for copied boxes */}
-                                {copiedBoxes[item.id] && (
-                                    <button
-                                        onClick={(e) => {
-                                            e.stopPropagation();
-                                            undoCopy(item.id);
-                                        }}
-                                        className="absolute top-2 right-2 bg-red-500 text-white rounded-full p-1 hover:bg-red-600 transition-colors"
-                                        title="Remove copied status"
-                                    >
-                                        <X className="w-3 h-3" />
-                                    </button>
-                                )}
-
-                                {/* Header */}
-                                <div className="border-b-2 border-gray-800 pb-2 mb-4">
-                                    <h3 className="font-bold text-lg">Invoice No.: {item.invoiceNo}</h3>
-                                </div>
-
-                                {/* Content */}
-                                <div className="space-y-1 text-sm font-mono leading-relaxed whitespace-pre-line">
-                                    {item.formattedText}
-                                </div>
-
-                                {/* Copy button */}
-                                <button
-                                    onClick={(e) => {
-                                        e.stopPropagation();
-                                        copyToClipboard(item.id, item.formattedText);
-                                    }}
-                                    className="absolute bottom-3 right-3 bg-blue-600 text-white p-2 rounded-lg hover:bg-blue-700 transition-colors opacity-0 group-hover:opacity-100"
-                                    title="Copy content"
-                                >
-                                    <Copy className="w-4 h-4" />
-                                </button>
-                            </div>
-                        ))}
-                    </div>
-                )}
+                {stage > 1 && savedProjects.length > 0 && recentProjects('Other projects', 'Open another saved project. Your current draft stays saved on this device.')}
 
                 {/* Logs section */}
                 {logs.length > 0 && (
-                    <div className="bg-gray-50 rounded-xl p-6">
-                        <div className="flex items-center justify-between mb-4">
-                            <h3 className="text-lg font-semibold text-gray-800">Processing Log</h3>
+                    <section className="card overflow-hidden" aria-labelledby="fcr-log-title">
+                        <div className="card-header flex items-center justify-between py-3">
+                            <div className="flex items-center gap-2">
+                                <h2 id="fcr-log-title" className="text-sm font-medium tracking-normal">Processing log</h2>
+                                <span className="badge tabular">{logs.length}</span>
+                            </div>
                             <button
+                                type="button"
                                 onClick={() => setLogs([])}
-                                className="text-sm text-gray-500 hover:text-gray-700"
+                                className="btn btn-ghost btn-sm"
                             >
-                                Clear Log
+                                Clear log
                             </button>
                         </div>
-                        <div className="max-h-64 overflow-y-auto space-y-2">
+                        <ol className="max-h-64 overflow-y-auto bg-bg-subtle px-5 py-3 font-mono text-xs leading-6">
                             {logs.map((log, index) => (
-                                <div
-                                    key={index}
-                                    className={`flex items-center text-sm p-2 rounded ${log.type === 'error'
-                                        ? 'bg-red-100 text-red-800'
-                                        : log.type === 'success'
-                                            ? 'bg-green-100 text-green-800'
-                                            : 'bg-blue-100 text-blue-800'
-                                        }`}
-                                >
+                                <li key={index} className="flex items-start gap-3">
+                                    <span className="tabular shrink-0 text-fg-subtle">{log.timestamp}</span>
                                     {log.type === 'error' ? (
-                                        <AlertCircle className="w-4 h-4 mr-2 flex-shrink-0" />
+                                        <AlertCircle className="mt-[5px] h-3.5 w-3.5 shrink-0 text-danger" aria-label="Error" />
                                     ) : log.type === 'success' ? (
-                                        <CheckCircle className="w-4 h-4 mr-2 flex-shrink-0" />
+                                        <CheckCircle className="mt-[5px] h-3.5 w-3.5 shrink-0 text-success" aria-label="Success" />
                                     ) : (
-                                        <FileText className="w-4 h-4 mr-2 flex-shrink-0" />
+                                        <Info className="mt-[5px] h-3.5 w-3.5 shrink-0 text-fg-subtle" aria-label="Info" />
                                     )}
-                                    <span className="text-xs text-gray-500 mr-3">{log.timestamp}</span>
-                                    <span>{log.message}</span>
-                                </div>
+                                    <span
+                                        className={
+                                            log.type === 'error'
+                                                ? 'text-danger'
+                                                : log.type === 'success'
+                                                    ? 'text-success'
+                                                    : 'text-fg-muted'
+                                        }
+                                    >
+                                        {log.message}
+                                    </span>
+                                </li>
                             ))}
-                        </div>
-                    </div>
-                )}
-
-                {/* Instructions */}
-                {!processedData && (
-                    <div className="bg-white rounded-xl shadow-lg p-8 text-center">
-                        <div className="max-w-2xl mx-auto">
-                            <h2 className="text-2xl font-bold text-gray-800 mb-4">How It Works</h2>
-                            <div className="text-left space-y-3 text-gray-600">
-                                <p>1. Upload a CSV file containing FCR data with the required columns</p>
-                                <p>2. Enter project name and year for easy identification</p>
-                                <p>3. Click "Process Data" to format and generate interactive FCR boxes</p>
-                                <p>4. Click "Save Project" to store your work in MongoDB for future access</p>
-                                <p>5. Click on any box to copy its entire content to clipboard</p>
-                                <p>6. Copied boxes are highlighted in yellow with a checkmark</p>
-                                <p>7. Use search and filters to find specific invoices or descriptions</p>
-                                <p>8. Export your data as DOC file with professional styling</p>
-                                <p>9. Your progress is automatically saved to MongoDB with project year</p>
-                                <p>10. Use the toolbar buttons for quick actions: Save, Undo, Reset, Export</p>
-                                <p>11. Load previous projects from the Recent Projects section</p>
-                                <p>12. Get instant feedback with SweetAlert-style notifications</p>
-                            </div>
-                        </div>
-                    </div>
+                        </ol>
+                    </section>
                 )}
             </div>
         </div>

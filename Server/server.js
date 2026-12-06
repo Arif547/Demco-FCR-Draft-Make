@@ -1,237 +1,222 @@
-// server.js - Simplified Express Backend with MongoDB for FCR Generator
+// server.js - Production-ready Express Server for FCR SaaS
 const express = require('express');
-const mongoose = require('mongoose');
 const cors = require('cors');
+const helmet = require('helmet');
+const compression = require('compression');
+const morgan = require('morgan');
+const rateLimit = require('express-rate-limit');
 const dotenv = require('dotenv');
+const mongoose = require('mongoose');
 
+// Load environment variables
 dotenv.config();
+
+// Import config & routes
+const connectDB = require('./config/db');
+const authRoutes = require('./routes/auth');
+const projectRoutes = require('./routes/projects');
+const orgRoutes = require('./routes/organizations');
+const billingRoutes = require('./routes/billing');
+const adminRoutes = require('./routes/admin');
+const siteRoutes = require('./routes/site');
+const feedbackRoutes = require('./routes/feedback');
+const { blockSuspended } = require('./middleware/blockSuspended');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-// Middleware
-app.use(cors({ origin: '*' })); // Only for development!
-app.use(express.json({ limit: '50mb' }));
+// Behind Vercel / Railway / Render / nginx the real visitor address is in X-Forwarded-For.
+// Without this every visitor looks like the proxy, so the rate limits below would be shared by everyone.
+app.set('trust proxy', 1);
 
-// MongoDB Connection
-const connectDB = async () => {
-    try {
-        const conn = await mongoose.connect(process.env.MONGODB_URI || 'mongodb://localhost:27017/fcr_generator');
-        console.log(`MongoDB Connected: ${conn.connection.host}`);
-    } catch (error) {
-        console.error('MongoDB connection error:', error);
-        process.exit(1);
-    }
-};
+// ===========================================
+// SECURITY MIDDLEWARE
+// ===========================================
 
-// Simplified FCR Project Schema
-const fcrProjectSchema = new mongoose.Schema({
-    name: {
-        type: String,
-        required: true,
-        trim: true
+// Helmet: secure HTTP headers
+app.use(helmet({
+    crossOriginResourcePolicy: { policy: 'cross-origin' },
+}));
+
+// CORS: restrict to allowed origins
+const allowedOrigins = process.env.CORS_ORIGINS
+    ? process.env.CORS_ORIGINS.split(',').map(o => o.trim())
+    : ['http://localhost:5173', 'http://localhost:3000'];
+
+app.use(cors({
+    origin: (origin, callback) => {
+        // Allow requests with no origin (mobile apps, curl, etc.) in development
+        if (!origin && process.env.NODE_ENV !== 'production') {
+            return callback(null, true);
+        }
+        if (!origin || allowedOrigins.includes(origin)) {
+            return callback(null, true);
+        }
+        callback(new Error(`CORS: Origin ${origin} not allowed`));
     },
-    year: {
-        type: Number,
-        required: true
+    credentials: true,
+    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization'],
+}));
+
+// Rate limiting: prevent abuse
+const isProduction = process.env.NODE_ENV === 'production';
+
+const apiLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    // Offices share one IP and the app saves as people copy boxes, so this is generous: it stops abuse, not normal use
+    max: 1000, // per IP per window
+    skip: () => !isProduction, // no limit while developing locally
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Too many requests',
+        message: 'Please try again in a few minutes.',
     },
-    processedData: [{
-        id: String,
-        index: Number,
-        description: String,
-        poNumbers: String,
-        goods: String,
-        invoiceNo: String,
-        invoiceDate: String,
-        adCode: String,
-        expSerial: String,
-        expYear: String,
-        entryDate: String,
-        lcContact: String,
-        contactDate: String,
-        countryCode: String,
-        formattedText: String
-    }],
-    copiedBoxes: {
-        type: mongoose.Schema.Types.Mixed,
-        default: {}
-    }
-}, {
-    timestamps: true
 });
 
-const FCRProject = mongoose.model('FCRProject', fcrProjectSchema);
-
-// Routes
-
-// GET /api/projects - Get all projects
-app.get('/api/projects', async (req, res) => {
-    try {
-        const projects = await FCRProject.find()
-            .sort({ updatedAt: -1 })
-            .select('name year createdAt updatedAt')
-            .lean();
-
-        res.json(projects);
-    } catch (error) {
-        console.error('Error fetching projects:', error);
-        res.status(500).json({ error: 'Failed to fetch projects' });
-    }
+// Stricter rate limit for auth endpoints
+const authLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 20, // Only 20 auth attempts per 15 min
+    // Profile reads (GET /api/auth/me) happen on every page load; only count writes
+    // such as register/sign-in, and don't limit at all while developing locally.
+    skip: (req) => !isProduction || req.method === 'GET',
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Too many authentication attempts',
+        message: 'Please try again later.',
+    },
 });
 
-// GET /api/projects/:id - Get project by ID
-app.get('/api/projects/:id', async (req, res) => {
-    try {
-        const project = await FCRProject.findById(req.params.id);
-        if (!project) {
-            return res.status(404).json({ error: 'Project not found' });
-        }
-        res.json(project);
-    } catch (error) {
-        console.error('Error fetching project:', error);
-        res.status(500).json({ error: 'Failed to fetch project' });
-    }
+// The Feedback form is open to everyone, so it is limited more: a few messages per hour per visitor
+const feedbackLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    max: 10,
+    skip: () => !isProduction,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Too many messages',
+        message: 'You sent a lot of feedback just now. Please try again in an hour.',
+    },
 });
 
-// POST /api/projects - Create new project
-app.post('/api/projects', async (req, res) => {
-    try {
-        const { name, year, processedData, copiedBoxes } = req.body;
+// ===========================================
+// GENERAL MIDDLEWARE
+// ===========================================
 
-        // Validation
-        if (!name || !name.trim()) {
-            return res.status(400).json({ error: 'Project name is required' });
-        }
+// Compression: gzip responses
+app.use(compression());
 
-        if (!year) {
-            return res.status(400).json({ error: 'Project year is required' });
-        }
+// Request logging
+if (process.env.NODE_ENV === 'production') {
+    app.use(morgan('combined'));
+} else {
+    app.use(morgan('dev'));
+}
 
-        if (!processedData || !Array.isArray(processedData) || processedData.length === 0) {
-            return res.status(400).json({ error: 'Processed data is required' });
-        }
+// Body parsing with size limits
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
 
-        // Check for duplicate name and year combination
-        const existingProject = await FCRProject.findOne({
-            name: name.trim(),
-            year: parseInt(year)
-        });
+// ===========================================
+// ROUTES
+// ===========================================
 
-        if (existingProject) {
-            return res.status(409).json({ error: 'Project with this name and year already exists' });
-        }
-
-        const project = new FCRProject({
-            name: name.trim(),
-            year: parseInt(year),
-            processedData,
-            copiedBoxes: copiedBoxes || {}
-        });
-
-        const savedProject = await project.save();
-        console.log('Project created:', savedProject.name, savedProject.year);
-        res.status(201).json(savedProject);
-    } catch (error) {
-        console.error('Error creating project:', error);
-        res.status(500).json({ error: 'Failed to create project' });
-    }
-});
-
-// PUT /api/projects/:id - Update project
-app.put('/api/projects/:id', async (req, res) => {
-    try {
-        const { name, year, processedData, copiedBoxes } = req.body;
-
-        // Build update object
-        const updateData = {};
-
-        if (name && name.trim()) {
-            updateData.name = name.trim();
-        }
-
-        if (year) {
-            updateData.year = parseInt(year);
-        }
-
-        if (processedData) {
-            updateData.processedData = processedData;
-        }
-
-        if (copiedBoxes !== undefined) {
-            updateData.copiedBoxes = copiedBoxes;
-        }
-
-        // Always update the timestamp
-        updateData.updatedAt = new Date();
-
-        console.log('Updating project with:', updateData);
-
-        const project = await FCRProject.findByIdAndUpdate(
-            req.params.id,
-            updateData,
-            { new: true, runValidators: true }
-        );
-
-        if (!project) {
-            return res.status(404).json({ error: 'Project not found' });
-        }
-
-        console.log('Project updated:', project.name, project.year);
-        res.json(project);
-    } catch (error) {
-        console.error('Error updating project:', error);
-        res.status(500).json({ error: 'Failed to update project' });
-    }
-});
-
-// DELETE /api/projects/:id - Delete project
-app.delete('/api/projects/:id', async (req, res) => {
-    try {
-        const project = await FCRProject.findByIdAndDelete(req.params.id);
-        if (!project) {
-            return res.status(404).json({ error: 'Project not found' });
-        }
-        res.json({ message: 'Project deleted successfully' });
-    } catch (error) {
-        console.error('Error deleting project:', error);
-        res.status(500).json({ error: 'Failed to delete project' });
-    }
-});
-
-// Health check endpoint
+// Health check (public)
 app.get('/api/health', (req, res) => {
     res.json({
         status: 'OK',
+        version: '2.0.0',
         timestamp: new Date().toISOString(),
-        mongodb: mongoose.connection.readyState === 1 ? 'Connected' : 'Disconnected'
+        mongodb: mongoose.connection.readyState === 1 ? 'Connected' : 'Disconnected',
+        environment: process.env.NODE_ENV || 'development',
     });
 });
 
-// Error handling middleware
+// Auth routes (with auth-specific rate limiting)
+app.use('/api/auth', authLimiter, authRoutes);
+
+// Project routes (with general rate limiting)
+app.use('/api/projects', apiLimiter, blockSuspended, projectRoutes);
+
+// Organization routes
+app.use('/api/organizations', apiLimiter, blockSuspended, orgRoutes);
+
+// bKash billing (users) and the admin dashboard (site admins only)
+app.use('/api/site', apiLimiter, siteRoutes);
+app.use('/api/feedback', feedbackLimiter, feedbackRoutes);
+app.use('/api/billing', apiLimiter, billingRoutes);
+app.use('/api/admin', apiLimiter, adminRoutes);
+
+// ===========================================
+// ERROR HANDLING
+// ===========================================
+
+// CORS error handler
+app.use((err, req, res, next) => {
+    if (err.message && err.message.startsWith('CORS:')) {
+        return res.status(403).json({
+            error: 'CORS Error',
+            message: 'This origin is not allowed to access this API.',
+        });
+    }
+    next(err);
+});
+
+// Global error handler
 app.use((error, req, res, next) => {
     console.error('Unhandled error:', error);
-    res.status(500).json({ error: 'Internal server error' });
+
+    const statusCode = error.statusCode || 500;
+    const message = process.env.NODE_ENV === 'production'
+        ? 'Internal server error'
+        : error.message;
+
+    res.status(statusCode).json({
+        error: 'Server Error',
+        message,
+        ...(process.env.NODE_ENV !== 'production' && { stack: error.stack }),
+    });
 });
 
 // 404 handler
 app.use('*', (req, res) => {
-    res.status(404).json({ error: 'Route not found' });
+    res.status(404).json({
+        error: 'Not Found',
+        message: `Route ${req.method} ${req.originalUrl} not found`,
+    });
 });
 
-// Connect to MongoDB and start server
+// ===========================================
+// START SERVER
+// ===========================================
+
 const startServer = async () => {
     await connectDB();
+
     app.listen(PORT, () => {
-        console.log(`Server is running on port ${PORT}`);
-        console.log(`Health check: http://localhost:${PORT}/api/health`);
+        console.log(`\n🚀 FCR SaaS Server running on port ${PORT}`);
+        console.log(`📋 Environment: ${process.env.NODE_ENV || 'development'}`);
+        console.log(`❤️  Health check: http://localhost:${PORT}/api/health`);
+        console.log(`🔐 Auth routes: /api/auth/*`);
+        console.log(`📁 Project routes: /api/projects/*\n`);
     });
 };
 
 startServer().catch(console.error);
 
 // Graceful shutdown
-process.on('SIGINT', async () => {
-    console.log('Shutting down gracefully...');
+const gracefulShutdown = async (signal) => {
+    console.log(`\n${signal} received. Shutting down gracefully...`);
     await mongoose.connection.close();
+    console.log('MongoDB connection closed.');
     process.exit(0);
-});
+};
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+
+module.exports = app; // Export for testing

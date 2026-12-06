@@ -1,0 +1,4 @@
+EXP Serial,Invoice Date,Entry Date,Date of Contact,Description,PO Numbers,Invoice No,AD Code,EXP Year,Lc Contact,Country short code,Goods
+123,2026-01-15,2026-01-20,2025-12-01,Box 1 - 120 CTNS,PO-10001,5001,1234,2026,LC-2025-0001,US,Porcelain Dinner Set
+4567,2026-02-10,2026-02-14,2026-01-05,Box 2 - 80 CTNS,PO-10002 / PO-10003,5002,1234,2026,LC-2025-0002,DE,Porcelain Mugs
+89,2026-03-03,2026-03-08,2026-02-01,Box 3 - 45 CTNS,PO-10004,5003,1234,2026,LC-2025-0003,GB,Porcelain Bowls

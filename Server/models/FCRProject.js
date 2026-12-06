@@ -1,6 +1,4 @@
-// -----------------------------------------------------------
-// models/FCRProject.js - Separated model file
-
+// models/FCRProject.js - Updated with multi-tenancy support
 const mongoose = require('mongoose');
 
 const fcrProjectSchema = new mongoose.Schema({
@@ -10,10 +8,27 @@ const fcrProjectSchema = new mongoose.Schema({
         trim: true,
         maxLength: 100
     },
+    year: {
+        type: Number,
+        required: true,
+    },
     description: {
         type: String,
         maxLength: 500,
         default: ''
+    },
+    // Multi-tenancy: ownership
+    userId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        required: true,
+        index: true,
+    },
+    organizationId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'Organization',
+        default: null,
+        index: true,
     },
     processedData: [{
         id: String,
@@ -30,9 +45,29 @@ const fcrProjectSchema = new mongoose.Schema({
         lcContact: String,
         contactDate: String,
         countryCode: String,
-        formattedText: String
+        formattedText: String,
+        // Edited by hand before copying: originalText keeps the generated text for "Restore original"
+        edited: { type: Boolean, default: false },
+        originalText: { type: String, default: null },
+        // A short note for the team, e.g. "LC date missing": { text, by, byId, at } or null
+        note: { type: mongoose.Schema.Types.Mixed, default: null },
     }],
+    // Which FCR format made the text: null = the team's Standard format
+    fcrTemplateId: {
+        type: String,
+        default: null,
+    },
+    fcrTemplateName: {
+        type: String,
+        default: null,
+        maxLength: 60,
+    },
     copiedBoxes: {
+        type: mongoose.Schema.Types.Mixed,
+        default: {}
+    },
+    // Who copied each box and when: { [boxId]: { by: name, byId: userId, at: Date } }
+    copyLog: {
         type: mongoose.Schema.Types.Mixed,
         default: {}
     },
@@ -58,10 +93,6 @@ const fcrProjectSchema = new mongoose.Schema({
     isArchived: {
         type: Boolean,
         default: false
-    },
-    createdBy: {
-        type: String,
-        default: 'system'
     },
     lastExportDate: {
         type: Date
@@ -95,10 +126,11 @@ fcrProjectSchema.pre('save', function (next) {
     next();
 });
 
-// Index for better query performance
-fcrProjectSchema.index({ name: 1, createdBy: 1 });
+// Indexes for multi-tenancy and query performance
+fcrProjectSchema.index({ userId: 1, name: 1, year: 1 }, { unique: true });
+fcrProjectSchema.index({ organizationId: 1, updatedAt: -1 });
+fcrProjectSchema.index({ userId: 1, updatedAt: -1 });
 fcrProjectSchema.index({ createdAt: -1 });
-fcrProjectSchema.index({ updatedAt: -1 });
 fcrProjectSchema.index({ isArchived: 1 });
 
 module.exports = mongoose.model('FCRProject', fcrProjectSchema);
